@@ -124,6 +124,19 @@ pub struct EventDecl {
     pub direction: EventDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element: Option<String>,
+    /// For an emitted event, the crossing it reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossing: Option<Crossing>,
+}
+
+/// What an emitted event means: `signal` came to be at or below the level held
+/// by the parameter `below`. The component finds the time itself and returns
+/// from its step there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Crossing {
+    pub signal: String,
+    pub below: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +237,21 @@ impl Descriptor {
             if event.name.is_empty() || !events.insert((event.name.as_str(), event.direction as u8))
             {
                 return invalid(format!("duplicate or empty event {}", event.name));
+            }
+            if let Some(crossing) = &event.crossing {
+                let parameter = self
+                    .variable(&crossing.below)
+                    .is_some_and(|level| level.causality == Causality::Parameter);
+                if event.direction != EventDirection::Out
+                    || !self.time.early_return
+                    || self.variable(&crossing.signal).is_none()
+                    || !parameter
+                {
+                    return invalid(format!(
+                        "event {} reports a crossing, which needs an emitted event, early return, a signal and a level parameter",
+                        event.name
+                    ));
+                }
             }
         }
         Ok(())

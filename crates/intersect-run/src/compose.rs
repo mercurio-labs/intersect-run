@@ -18,6 +18,18 @@
 //! }
 //! ```
 //!
+//! Rules inside `every` are read at each communication point. A rule that acts
+//! at a crossing stands outside it: the component that owns the signal finds
+//! the moment and the coordinator reacts there.
+//!
+//! ```text
+//!     when battery.charge crosses below manager.thresholdPercent %
+//!         send BatteryLow to manager
+//!     when battery.charge crosses below criterion.reservePercent %
+//!         record ReserveReached
+//!     record battery.charge every 1 s
+//! ```
+//!
 //! Parsing needs nothing but the text. A participant's kind and target are
 //! opaque here: the host resolves them to components. Turning a binding into a
 //! plan needs those components' descriptors and a table of units, both supplied
@@ -25,8 +37,10 @@
 
 use crate::{
     Time,
-    component::{ComponentError, Descriptor, Unit},
-    coordinator::{CaseValue, Connection, Plan, Port, StateOutput, ThresholdRule},
+    component::{Causality, ComponentError, Descriptor, Unit},
+    coordinator::{
+        CaseValue, Connection, EmittedRule, Level, Plan, Port, Reaction, StateOutput, ThresholdRule,
+    },
 };
 use std::{collections::BTreeMap, fmt};
 
@@ -83,6 +97,12 @@ pub enum Rule {
         event: String,
         to: String,
     },
+    /// React at the moment a signal comes to be at or below a level.
+    Crossing {
+        signal: Port,
+        below: Quantity,
+        then: Then,
+    },
     StateOutput {
         target: Port,
         selector: Port,
@@ -93,13 +113,22 @@ pub enum Rule {
         to: Port,
     },
     Record(Vec<Port>),
+    /// `record each transition`. Transitions are always in the trace.
+    RecordTransitions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Then {
+    Send { event: String, to: String },
+    Record(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binding {
     pub name: String,
     pub participants: Vec<Participant>,
-    /// The communication interval and the unit it was written in.
+    /// The communication interval and the unit it was written in, from the
+    /// `every` block or from `record … every`.
     pub every: (f64, String),
     /// Each rule with the first and last source line it occupies.
     pub rules: Vec<(Rule, usize, usize)>,
@@ -256,28 +285,70 @@ impl Parser {
         Ok(Quantity { port, unit })
     }
 
-    fn rule(&mut self) -> Result<(Rule, usize, usize), BindingError> {
+    fn interval(&mut self) -> Result<(f64, String), BindingError> {
+        let Some(Token::Number(interval)) = self.peek().cloned() else {
+            return fail(self.line(), "expected an interval");
+        };
+        self.at += 1;
+        Ok((interval, self.word("a time unit")?))
+    }
+
+    /// One rule. `sampled` says whether it stands inside an `every` block.
+    fn rule(
+        &mut self,
+        sampled: bool,
+        clock: &mut Option<(f64, String)>,
+    ) -> Result<(Rule, usize, usize), BindingError> {
         let first = self.line();
         let rule = if self.is_word("when") {
             self.at += 1;
             let signal = self.port()?;
             if self.is_word("crosses") {
-                return fail(
-                    self.line(),
-                    "`crosses` needs early return, which the coordinator does not support yet",
-                );
-            }
-            self.keyword("falls")?;
-            self.keyword("below")?;
-            let below = self.quantity()?;
-            self.keyword("send")?;
-            let event = self.word("an event")?;
-            self.keyword("to")?;
-            Rule::Threshold {
-                signal,
-                below,
-                event,
-                to: self.word("a participant")?,
+                if sampled {
+                    return fail(
+                        self.line(),
+                        "a crossing is not sampled; write it outside the `every` block",
+                    );
+                }
+                self.at += 1;
+                self.keyword("below")?;
+                let below = self.quantity()?;
+                let then = if self.is_word("record") {
+                    self.at += 1;
+                    Then::Record(self.word("a name for the moment")?)
+                } else {
+                    self.keyword("send")?;
+                    let event = self.word("an event")?;
+                    self.keyword("to")?;
+                    Then::Send {
+                        event,
+                        to: self.word("a participant")?,
+                    }
+                };
+                Rule::Crossing {
+                    signal,
+                    below,
+                    then,
+                }
+            } else {
+                if !sampled {
+                    return fail(
+                        first,
+                        "`falls below` is read on a clock and belongs inside an `every` block",
+                    );
+                }
+                self.keyword("falls")?;
+                self.keyword("below")?;
+                let below = self.quantity()?;
+                self.keyword("send")?;
+                let event = self.word("an event")?;
+                self.keyword("to")?;
+                Rule::Threshold {
+                    signal,
+                    below,
+                    event,
+                    to: self.word("a participant")?,
+                }
             }
         } else if self.is_word("set") {
             self.at += 1;
@@ -307,12 +378,29 @@ impl Parser {
             }
         } else if self.is_word("record") {
             self.at += 1;
-            let mut ports = vec![self.port()?];
-            while self.is_symbol(',') {
+            if self.is_word("each") {
                 self.at += 1;
-                ports.push(self.port()?);
+                self.keyword("transition")?;
+                Rule::RecordTransitions
+            } else {
+                let mut ports = vec![self.port()?];
+                while self.is_symbol(',') {
+                    self.at += 1;
+                    ports.push(self.port()?);
+                }
+                // An interval belongs to this rule only on the same line;
+                // on the next it opens an `every` block.
+                if self.is_word("every") && self.line() == self.previous_line() {
+                    let line = self.line();
+                    self.at += 1;
+                    let interval = self.interval()?;
+                    if clock.as_ref().is_some_and(|known| *known != interval) {
+                        return fail(line, "a binding has one clock");
+                    }
+                    *clock = Some(interval);
+                }
+                Rule::Record(ports)
             }
-            Rule::Record(ports)
         } else {
             return fail(first, "expected `when`, `set`, `connect` or `record`");
         };
@@ -331,29 +419,26 @@ impl Binding {
         parser.symbol('{')?;
         let mut participants: Vec<Participant> = Vec::new();
         let mut every = None;
+        let mut block = false;
         let mut rules = Vec::new();
         while !parser.is_symbol('}') {
             let line = parser.line();
             if parser.is_word("every") {
                 parser.at += 1;
-                if every.is_some() {
+                let interval = parser.interval()?;
+                if block || every.as_ref().is_some_and(|known| *known != interval) {
                     return fail(line, "a binding has one clock");
                 }
-                let Some(Token::Number(interval)) = parser.peek().cloned() else {
-                    return fail(line, "expected an interval");
-                };
-                parser.at += 1;
-                every = Some((interval, parser.word("a time unit")?));
+                block = true;
+                every = Some(interval);
                 parser.symbol('{')?;
                 while !parser.is_symbol('}') {
-                    rules.push(parser.rule()?);
+                    rules.push(parser.rule(true, &mut every)?);
                 }
                 parser.symbol('}')?;
-            } else if matches!(parser.peek(), Some(Token::Word(word)) if word == "connect" || word == "record")
+            } else if matches!(parser.peek(), Some(Token::Word(word)) if ["when", "set", "connect", "record"].contains(&word.as_str()))
             {
-                rules.push(parser.rule()?);
-            } else if parser.is_word("when") || parser.is_word("set") {
-                return fail(line, "this rule belongs inside an `every` block");
+                rules.push(parser.rule(false, &mut every)?);
             } else {
                 let alias = parser.word("a participant or `every`")?;
                 parser.keyword("is")?;
@@ -378,7 +463,10 @@ impl Binding {
             return fail(parser.line(), "unexpected text after the binding");
         }
         let Some(every) = every else {
-            return fail(1, "a binding needs an `every` clock");
+            return fail(
+                1,
+                "a binding needs a clock: an `every` block or `record … every`",
+            );
         };
         Ok(Self {
             name,
@@ -486,11 +574,15 @@ impl Binding {
             end,
             connections: Vec::new(),
             events: Vec::new(),
+            emitted: Vec::new(),
+            levels: Vec::new(),
             outputs: Vec::new(),
             record: Vec::new(),
         };
         let mut recorded = Vec::new();
         let mut implied = Vec::new();
+        // The crossing events of each component already given to a rule.
+        let mut taken: Vec<(String, String)> = Vec::new();
         for (rule, first, last) in &self.rules {
             let id = format!("{}.bind:{first}-{last}", self.name);
             match rule {
@@ -508,6 +600,80 @@ impl Binding {
                         scale: scale(below, signal, *first)?,
                         event: event.clone(),
                         to: to.clone(),
+                    });
+                }
+                Rule::Crossing {
+                    signal,
+                    below,
+                    then,
+                } => {
+                    implied.push(signal.clone());
+                    let owner = descriptors
+                        .iter()
+                        .find(|descriptor| descriptor.id == signal.component)
+                        .ok_or_else(|| BindingError {
+                            line: *first,
+                            message: format!("{} is not a participant", signal.component),
+                        })?;
+                    // Each of a signal's detectors has its own level, so rules
+                    // take them in the order the component declares them.
+                    let Some((event, crossing)) = owner.events.iter().find_map(|event| {
+                        let crossing = event.crossing.as_ref()?;
+                        (crossing.signal == signal.variable
+                            && !taken.contains(&(owner.id.clone(), event.name.clone())))
+                        .then_some((event, crossing))
+                    }) else {
+                        return fail(
+                            *first,
+                            format!(
+                                "{} reports no{} crossing of {signal}; it must find the moment itself",
+                                signal.component,
+                                if taken.iter().any(|(id, _)| *id == owner.id) {
+                                    " further"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
+                    };
+                    taken.push((owner.id.clone(), event.name.clone()));
+                    let source = descriptors
+                        .iter()
+                        .find(|descriptor| descriptor.id == below.port.component)
+                        .and_then(|descriptor| descriptor.variable(&below.port.variable));
+                    let Some(level) = source
+                        .filter(|variable| variable.causality == Causality::Parameter)
+                        .and_then(|variable| variable.start.as_ref())
+                        .and_then(serde_json::Value::as_f64)
+                    else {
+                        return fail(
+                            *first,
+                            format!(
+                                "{} must be a parameter with a number: a crossing level is fixed before the run",
+                                below.port
+                            ),
+                        );
+                    };
+                    plan.levels.push(Level {
+                        parameter: Port {
+                            component: owner.id.clone(),
+                            variable: crossing.below.clone(),
+                        },
+                        value: level * scale(below, signal, *first)?,
+                    });
+                    plan.emitted.push(EmittedRule {
+                        id,
+                        from: owner.id.clone(),
+                        event: event.name.clone(),
+                        then: match then {
+                            Then::Send { event, to } => Reaction::Send {
+                                event: event.clone(),
+                                to: to.clone(),
+                            },
+                            Then::Record(label) => Reaction::Record {
+                                label: label.clone(),
+                            },
+                        },
                     });
                 }
                 Rule::StateOutput {
@@ -541,6 +707,7 @@ impl Binding {
                     });
                 }
                 Rule::Record(ports) => recorded.extend(ports.iter().cloned()),
+                Rule::RecordTransitions => {}
             }
         }
         // Without a `record` rule, record what the rules read and write.

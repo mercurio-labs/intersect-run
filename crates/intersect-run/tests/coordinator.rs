@@ -143,6 +143,7 @@ pub(super) fn manager() -> Result<Box<dyn Component>, ComponentError> {
             "elements": {"transitions": {"conserve": "BatteryDemo::PowerManager::conserve"}},
             "parameters": [
                 parameter("thresholdPercent", 20),
+                parameter("earlyThresholdPercent", 25),
                 parameter("normalWatts", 40),
                 parameter("lowPowerWatts", 10)
             ]

@@ -63,6 +63,9 @@ pub enum EntryKind {
     InputRejected,
     StepFired,
     TimeAdvanced,
+    /// A component emitted an event during a step. The label is the name a
+    /// rule gave the moment, or the event's own name.
+    EventEmitted,
     /// A recording tick with no event.
     Sample,
     RunEnd,
