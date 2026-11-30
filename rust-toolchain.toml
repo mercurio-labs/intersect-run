@@ -1,0 +1,5 @@
+# The Rust release used for local builds. Bump it, then fix new clippy lints.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
