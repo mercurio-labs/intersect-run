@@ -63,6 +63,13 @@ impl<T: Transport> BridgeComponent<T> {
         })
     }
 
+    /// Give the far side parameter values learned after it described itself,
+    /// such as the level of a crossing. It accepts them until it is initialized.
+    pub fn parameters(&mut self, values: &Values) -> Result<(), ComponentError> {
+        self.request(json!({"op": "parameters", "values": values}))
+            .map(drop)
+    }
+
     fn exchange(transport: &mut T, request: &Value) -> Result<Value, ComponentError> {
         let reply = transport.call(request).map_err(remote)?;
         match reply.get("error").and_then(Value::as_str) {
@@ -194,8 +201,10 @@ mod process {
     /// The FMPy runner, so a host can start it without a checkout of this crate.
     pub const FMPY_BRIDGE: &str = include_str!("../bridges/fmpy_bridge.py");
 
-    /// The command that runs one FMI 2.0 Co-Simulation FMU as a bridged
-    /// component. `python` must have FMPy installed.
+    /// The command that runs one FMI 2.0 or 3.0 Co-Simulation FMU as a bridged
+    /// component. `python` must have FMPy installed. Add
+    /// `--crossing signal:parameter:indicator` for each crossing the FMU is to
+    /// report.
     pub fn fmpy_command(python: &Path, fmu: &Path, instance: &str, nanos_per_tick: u64) -> Command {
         let mut command = Command::new(python);
         command

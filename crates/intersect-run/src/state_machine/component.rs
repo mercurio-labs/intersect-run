@@ -205,6 +205,7 @@ impl ChartComponent {
             .map(|(name, _)| EventDecl {
                 name: name.clone(),
                 direction: EventDirection::In,
+                crossing: None,
                 element: input.elements.events.get(name).cloned(),
             })
             .collect();

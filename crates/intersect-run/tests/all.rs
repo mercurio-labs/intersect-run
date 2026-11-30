@@ -3,6 +3,7 @@ mod component;
 mod compose;
 mod coordinator;
 mod coupled_ode;
+mod crossing;
 mod kernel;
 mod numerics;
 mod parametric;

@@ -29,7 +29,7 @@ const BATTERY_POWER: &str = r#"binding BatteryPower {
 "#;
 
 /// Units are data the host supplies; the binding language knows none.
-fn units() -> BTreeMap<String, Unit> {
+pub(super) fn units() -> BTreeMap<String, Unit> {
     let scaled = |label: &str, base: &[(&str, i8)], factor: Option<f64>| {
         let mut unit = unit(label, base)?;
         unit.factor = factor;
@@ -190,10 +190,10 @@ fn stated_units_scale_values_into_the_unit_of_the_port_they_reach() -> Outcome {
 fn binding_problems_are_reported_with_their_line() -> Outcome {
     let parse = |source: &str| Binding::parse(source).err().map(|error| error.to_string());
     let message = |source: &str| parse(source).ok_or("the binding should be refused");
-    assert!(message("binding B { a is fmu \"x\" }")?.contains("needs an `every` clock"));
+    assert!(message("binding B { a is fmu \"x\" }")?.contains("needs a clock"));
     assert!(
         message(&BATTERY_POWER.replace("falls below", "crosses below"))?
-            .starts_with("line 6: `crosses` needs early return")
+            .starts_with("line 6: a crossing is not sampled")
     );
     assert!(
         message(&BATTERY_POWER.replace("\"catalog:Battery\"", "\"catalog:Battery"))?

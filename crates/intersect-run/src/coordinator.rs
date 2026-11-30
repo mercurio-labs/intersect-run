@@ -3,14 +3,19 @@
 //!
 //! At each communication point it reads, decides which rules fire, delivers
 //! their events, propagates values, records, and then advances every
-//! component. Components never call each other. Early return from a step and
-//! events emitted by components are refused in this version.
+//! component. Components never call each other.
+//!
+//! A component that may return early is stepped before the others. When it
+//! stops short, the others advance to the same tick, the events it emitted are
+//! handled there, and the step resumes toward the same communication point.
+//! Two components stopping short at different ticks would need one of them
+//! rolled back, which is refused.
 
 use crate::{
     RunError, Time,
     component::{
         Causality, Cause, Component, ComponentError, Delivery, Descriptor, EventDirection,
-        StepReason, ValueType, Values,
+        StepReason, ValueType, Values, Variability,
     },
     signal_trace::{EntryKind, PlanRef, SignalRecorder, SignalTrace},
 };
@@ -96,6 +101,37 @@ pub struct StateOutput {
     pub cases: BTreeMap<String, CaseValue>,
 }
 
+/// What to do when a component emits an event.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum Reaction {
+    /// Deliver an event to another component.
+    Send { event: String, to: String },
+    /// Note the moment in the trace under this name.
+    Record { label: String },
+}
+
+/// React to an event a component emits during a step, at the tick it reports.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmittedRule {
+    pub id: String,
+    /// The component that emits the event.
+    pub from: String,
+    pub event: String,
+    pub then: Reaction,
+}
+
+/// A value a parameter must hold for the plan to mean what it says, such as
+/// the level of a crossing. The host gives it to the component when it builds
+/// it; the coordinator checks it once the component is initialized.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Level {
+    pub parameter: Port,
+    pub value: f64,
+}
+
 /// A compiled composition: who runs together, on what clock, and how values
 /// and events move between them.
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +149,11 @@ pub struct Plan {
     pub connections: Vec<Connection>,
     #[serde(default)]
     pub events: Vec<ThresholdRule>,
+    /// Rules for events the components emit, in declaration order.
+    #[serde(default)]
+    pub emitted: Vec<EmittedRule>,
+    #[serde(default)]
+    pub levels: Vec<Level>,
     #[serde(default)]
     pub outputs: Vec<StateOutput>,
     /// The variables written to the trace.
@@ -259,6 +300,38 @@ impl Coordinator {
                 )));
             }
         }
+        for rule in &self.plan.emitted {
+            if !rules.insert(&rule.id) {
+                return Err(invalid(format!("two rules are named {}", rule.id)));
+            }
+            if self
+                .descriptor(&rule.from)?
+                .event(&rule.event, EventDirection::Out)
+                .is_none()
+            {
+                return Err(invalid(format!(
+                    "{} does not emit event {}",
+                    rule.from, rule.event
+                )));
+            }
+            if let Reaction::Send { event, to } = &rule.then
+                && self
+                    .descriptor(to)?
+                    .event(event, EventDirection::In)
+                    .is_none()
+            {
+                return Err(invalid(format!("{to} does not accept event {event}")));
+            }
+        }
+        for level in &self.plan.levels {
+            let variable = self.variable(&level.parameter)?;
+            if variable.causality != Causality::Parameter
+                || variable.variability == Variability::Continuous
+                || !level.value.is_finite()
+            {
+                return Err(invalid(format!("{} cannot hold a level", level.parameter)));
+            }
+        }
         for port in &self.plan.record {
             self.variable(port)?;
         }
@@ -318,40 +391,98 @@ impl Coordinator {
             member.component.initialize(0)?;
         }
 
+        for level in &plan.levels {
+            let held = number(&level.parameter, &self.get(&level.parameter)?)?;
+            if (held - level.value).abs() > 1e-12 * level.value.abs().max(1.0) {
+                return Err(invalid(format!(
+                    "{} holds {held}, and the plan needs {}",
+                    level.parameter, level.value
+                )));
+            }
+        }
+
         let mut armed: BTreeMap<String, bool> = BTreeMap::new();
         let mut now: Time = 0;
+        // Events emitted on the way to `now`, with the component that emitted them.
+        let mut emitted: Vec<(String, String)> = Vec::new();
+        let mut stalled = 0;
         loop {
+            let on_grid = now.is_multiple_of(plan.step);
             // Read and decide against one snapshot, before any event is delivered.
+            // Sampled rules are read at communication points only.
             let mut fired = Vec::new();
-            for rule in &plan.events {
+            for rule in plan.events.iter().filter(|_| on_grid) {
                 let level = number(&rule.below, &self.get(&rule.below)?)? * rule.scale;
                 let below = number(&rule.signal, &self.get(&rule.signal)?)? < level;
                 if below && !armed.get(&rule.id).copied().unwrap_or(false) {
-                    fired.push(rule);
+                    fired.push((rule.id.as_str(), rule.event.as_str(), rule.to.as_str()));
                 }
                 armed.insert(rule.id.clone(), below);
             }
+            let reacted = !emitted.is_empty();
+            for (from, event) in &emitted {
+                let mut handled = false;
+                for rule in &plan.emitted {
+                    if rule.from != *from || rule.event != *event {
+                        continue;
+                    }
+                    handled = true;
+                    match &rule.then {
+                        Reaction::Send { event, to } => {
+                            fired.push((rule.id.as_str(), event.as_str(), to.as_str()));
+                        }
+                        Reaction::Record { label } => {
+                            let cause = Cause {
+                                element: self
+                                    .descriptor(from)?
+                                    .event(event, EventDirection::Out)
+                                    .and_then(|declared| declared.element.clone()),
+                                rule: Some(rule.id.clone()),
+                                label: Some(event.clone()),
+                            };
+                            recorder.record_ports(
+                                now,
+                                EntryKind::EventEmitted,
+                                Some(from),
+                                label,
+                                &[],
+                                Some(cause),
+                            )?;
+                        }
+                    }
+                }
+                if !handled {
+                    recorder.record_ports(
+                        now,
+                        EntryKind::EventEmitted,
+                        Some(from),
+                        event,
+                        &[],
+                        None,
+                    )?;
+                }
+            }
+            emitted.clear();
             // Deliver in declaration order. Each reaction completes before the next.
-            for rule in fired {
+            for (rule, event, to) in fired {
                 let member = self
                     .members
-                    .get_mut(&rule.to)
-                    .ok_or_else(|| invalid(format!("unknown component {}", rule.to)))?;
-                let delivery = member.component.deliver(&rule.event)?;
+                    .get_mut(to)
+                    .ok_or_else(|| invalid(format!("unknown component {to}")))?;
+                let delivery = member.component.deliver(event)?;
                 let mut cause = member.component.explain().unwrap_or(Cause {
                     element: None,
                     rule: None,
                     label: None,
                 });
-                cause.rule = Some(rule.id.clone());
+                cause.rule = Some(rule.to_owned());
                 let (kind, label) = match delivery {
-                    Delivery::Applied => (EntryKind::EventDelivered, rule.event.clone()),
-                    Delivery::Rejected(reason) => (
-                        EntryKind::InputRejected,
-                        format!("{}: {reason}", rule.event),
-                    ),
+                    Delivery::Applied => (EntryKind::EventDelivered, event.to_owned()),
+                    Delivery::Rejected(reason) => {
+                        (EntryKind::InputRejected, format!("{event}: {reason}"))
+                    }
                 };
-                recorder.record_ports(now, kind, Some(&rule.to), &label, &[], Some(cause))?;
+                recorder.record_ports(now, kind, Some(to), &label, &[], Some(cause))?;
             }
             // Propagate: state-selected outputs first, then connections, in order.
             for output in &plan.outputs {
@@ -369,50 +500,84 @@ impl Coordinator {
                 let value = self.get(&connection.from)?;
                 self.set(&connection.to, value)?;
             }
-            // Record what holds at this point, after reactions and propagation.
-            let kind = if now == 0 {
-                EntryKind::RunStart
-            } else {
-                EntryKind::Sample
-            };
-            recorder.record_ports(now, kind, None, "", &self.recorded()?, None)?;
+            // Record what holds at this point, after reactions and propagation:
+            // at every communication point, and wherever an event was handled.
+            if on_grid || reacted {
+                let kind = if now == 0 {
+                    EntryKind::RunStart
+                } else {
+                    EntryKind::Sample
+                };
+                recorder.record_ports(now, kind, None, "", &self.recorded()?, None)?;
+            }
 
             if now == plan.end {
                 break;
             }
-            let next = now.checked_add(plan.step).ok_or(RunError::TimeOverflow {
-                now,
-                delay: plan.step,
-            })?;
-            for (id, member) in &mut self.members {
-                let until = next
+            let next =
+                (now - now % plan.step)
+                    .checked_add(plan.step)
+                    .ok_or(RunError::TimeOverflow {
+                        now,
+                        delay: plan.step,
+                    })?;
+            // Those that may stop short go first, so the rest can follow them.
+            let mut order = self.members.iter_mut().collect::<Vec<_>>();
+            order.sort_by_key(|(_, member)| !member.component.describe().time.early_return);
+            let mut reached = next;
+            let mut advanced: Option<&String> = None;
+            for (id, member) in order {
+                let until = reached
                     .checked_mul(member.ratio)
                     .ok_or(RunError::TimeOverflow {
-                        now: next,
+                        now: reached,
                         delay: member.ratio,
                     })?;
                 let result = member.component.step(until)?;
-                if !result.events.is_empty() {
-                    return Err(ComponentError::Unsupported(
-                        "events emitted by components are not coordinated yet",
-                    ));
+                let descriptor = member.component.describe();
+                for event in result.events {
+                    if descriptor.event(&event, EventDirection::Out).is_none() {
+                        return Err(invalid(format!("{id} emitted undeclared event {event}")));
+                    }
+                    emitted.push((id.clone(), event));
                 }
                 match result.reason {
-                    StepReason::Reached | StepReason::Quiescent if result.reached == until => {}
                     StepReason::Terminated => {
                         return Err(invalid(format!(
                             "{id} terminated at tick {}",
                             result.reached
                         )));
                     }
+                    _ if result.reached == until => {}
+                    StepReason::EarlyReturn
+                        if descriptor.time.early_return
+                            && result.reached < until
+                            && result.reached >= now * member.ratio
+                            && result.reached.is_multiple_of(member.ratio) =>
+                    {
+                        if let Some(earlier) = advanced {
+                            return Err(invalid(format!(
+                                "{id} stopped at an earlier tick than {earlier} had already reached; coordinating that needs saved state"
+                            )));
+                        }
+                        reached = result.reached / member.ratio;
+                    }
                     _ => {
-                        return Err(ComponentError::Unsupported(
-                            "early return from a step is not coordinated yet",
-                        ));
+                        return Err(invalid(format!(
+                            "{id} reported tick {} for a step to {until}",
+                            result.reached
+                        )));
                     }
                 }
+                advanced = Some(id);
             }
-            now = next;
+            stalled = if reached == now { stalled + 1 } else { 0 };
+            if stalled > 10 {
+                return Err(invalid(format!(
+                    "the components stopped at tick {now} repeatedly without advancing"
+                )));
+            }
+            now = reached;
         }
         recorder.record_ports(now, EntryKind::RunEnd, None, "end", &[], None)?;
         for member in self.members.values_mut() {

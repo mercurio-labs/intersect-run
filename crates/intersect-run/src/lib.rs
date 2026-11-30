@@ -2,6 +2,7 @@
 pub mod bridge;
 pub mod component;
 pub mod compose;
+pub mod constants;
 pub mod coordinator;
 pub mod coupled_ode;
 pub mod numerics;
