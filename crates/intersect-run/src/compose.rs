@@ -36,6 +36,7 @@
 //! plan needs those components' descriptors and a table of units, both supplied
 //! by the host. This module knows no unit of its own.
 
+use crate::study::{Case, Comparison, Limit, Measure, MeasureKind, Requirement, Study};
 use crate::{
     Time,
     component::{Causality, ComponentError, Descriptor, Unit},
@@ -71,6 +72,18 @@ fn fail<T>(line: usize, message: impl Into<String>) -> Result<T, BindingError> {
         line,
         message: message.into(),
     })
+}
+
+fn reaction(then: &Then) -> Reaction {
+    match then {
+        Then::Send { event, to } => Reaction::Send {
+            event: event.clone(),
+            to: to.clone(),
+        },
+        Then::Record(label) => Reaction::Record {
+            label: label.clone(),
+        },
+    }
 }
 
 /// One model taking part, named by an alias the rules use.
@@ -137,6 +150,12 @@ pub struct Binding {
     pub every: (f64, String),
     /// Each rule with the first and last source line it occupies.
     pub rules: Vec<(Rule, usize, usize)>,
+    /// For each rule, the model element it comes from, as written after
+    /// `for`. Opaque here, like a participant's: the host resolves it, and
+    /// the plan carries it so a trace can say which element a rule answers to.
+    pub rule_elements: Vec<Option<String>>,
+    /// What the binding measures and requires of a run.
+    pub study: Study,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +317,146 @@ impl Parser {
         Ok((interval, self.word("a time unit")?))
     }
 
+    /// The model element a rule or requirement comes from: `for "Name"`.
+    fn tag(&mut self) -> Result<Option<String>, BindingError> {
+        if !(self.is_word("for")
+            && matches!(self.tokens.get(self.at + 1), Some((Token::Text(_), _))))
+        {
+            return Ok(None);
+        }
+        self.at += 1;
+        let Some(Token::Text(element)) = self.peek().cloned() else {
+            return fail(self.line(), "expected a quoted model element after `for`");
+        };
+        self.at += 1;
+        Ok(Some(element))
+    }
+
+    /// Whether the next word opens a study statement and is not a participant
+    /// that happens to bear that name.
+    fn is_statement(&self, word: &str) -> bool {
+        self.is_word(word)
+            && !matches!(self.tokens.get(self.at + 1), Some((Token::Word(next), _)) if next == "is")
+    }
+
+    /// A unit, when one follows on the same line.
+    fn unit(&mut self) -> Option<String> {
+        let line = self.previous_line();
+        match self.tokens.get(self.at) {
+            Some((Token::Word(unit), at)) if *at == line && unit != "for" => {
+                let unit = unit.clone();
+                self.at += 1;
+                Some(unit)
+            }
+            _ => None,
+        }
+    }
+
+    /// `run until`, `measure`, `require` or `case`.
+    fn statement(&mut self, study: &mut Study) -> Result<(), BindingError> {
+        let line = self.line();
+        if self.is_word("run") {
+            self.at += 1;
+            self.keyword("until")?;
+            if study.until.is_some() {
+                return fail(line, "a binding says once how long it runs");
+            }
+            study.until = Some(self.interval()?);
+        } else if self.is_word("measure") {
+            self.at += 1;
+            let name = self.word("a name for the measure")?;
+            self.keyword("is")?;
+            let kind = if self.is_word("time") {
+                self.at += 1;
+                self.keyword("of")?;
+                MeasureKind::TimeOf(self.word("a recorded moment or an event")?)
+            } else if self.is_word("minimum") || self.is_word("maximum") {
+                let least = self.is_word("minimum");
+                self.at += 1;
+                self.keyword("of")?;
+                let port = self.port()?;
+                if least {
+                    MeasureKind::Minimum(port)
+                } else {
+                    MeasureKind::Maximum(port)
+                }
+            } else {
+                let port = self.port()?;
+                self.keyword("at")?;
+                if self.is_word("end") {
+                    self.at += 1;
+                    MeasureKind::At(port, None)
+                } else {
+                    MeasureKind::At(port, Some(self.interval()?))
+                }
+            };
+            let unit = if self.is_word("in") {
+                self.at += 1;
+                Some(self.word("a unit")?)
+            } else {
+                None
+            };
+            study.measures.push(Measure {
+                name,
+                kind,
+                unit,
+                line,
+            });
+        } else if self.is_word("require") {
+            self.at += 1;
+            let measure = self.word("a measure")?;
+            self.keyword("at")?;
+            let comparison = if self.is_word("least") {
+                Comparison::AtLeast
+            } else if self.is_word("most") {
+                Comparison::AtMost
+            } else {
+                return fail(self.line(), "expected `at least` or `at most`");
+            };
+            self.at += 1;
+            let limit = if let Some(Token::Number(value)) = self.peek().cloned() {
+                self.at += 1;
+                Limit::Number(value, self.unit())
+            } else {
+                let port = self.port()?;
+                Limit::Parameter(Quantity {
+                    port,
+                    unit: self.unit(),
+                })
+            };
+            study.requirements.push(Requirement {
+                measure,
+                comparison,
+                limit,
+                element: self.tag()?,
+                line,
+            });
+        } else {
+            self.keyword("case")?;
+            let name = self.word("a name for the case")?;
+            let mut overrides = Vec::new();
+            if self.is_symbol('{') {
+                self.at += 1;
+                while !self.is_symbol('}') {
+                    let port = self.port()?;
+                    self.keyword("is")?;
+                    let Some(Token::Number(value)) = self.peek().cloned() else {
+                        return fail(self.line(), "expected a number");
+                    };
+                    self.at += 1;
+                    overrides.push((port, value));
+                }
+                self.symbol('}')?;
+            }
+            study.cases.push(Case {
+                name,
+                overrides,
+                line,
+            });
+        }
+        Ok(())
+    }
+
     /// One rule. `sampled` says whether it stands inside an `every` block.
     fn rule(
         &mut self,
@@ -426,6 +585,8 @@ impl Binding {
         let mut every = None;
         let mut block = false;
         let mut rules = Vec::new();
+        let mut rule_elements = Vec::new();
+        let mut study = Study::default();
         while !parser.is_symbol('}') {
             let line = parser.line();
             if parser.is_word("every") {
@@ -439,11 +600,18 @@ impl Binding {
                 parser.symbol('{')?;
                 while !parser.is_symbol('}') {
                     rules.push(parser.rule(true, &mut every)?);
+                    rule_elements.push(parser.tag()?);
                 }
                 parser.symbol('}')?;
             } else if matches!(parser.peek(), Some(Token::Word(word)) if ["when", "set", "connect", "record"].contains(&word.as_str()))
             {
                 rules.push(parser.rule(false, &mut every)?);
+                rule_elements.push(parser.tag()?);
+            } else if ["run", "measure", "require", "case"]
+                .iter()
+                .any(|word| parser.is_statement(word))
+            {
+                parser.statement(&mut study)?;
             } else {
                 let alias = parser.word("a participant or `every`")?;
                 parser.keyword("is")?;
@@ -490,7 +658,55 @@ impl Binding {
             participants,
             every,
             rules,
+            rule_elements,
+            study,
         })
+    }
+
+    /// Replace every model element name, on participants, rules and
+    /// requirements, by what the host resolves it to: the key its diagrams
+    /// carry. A name the host cannot resolve is an error at its line.
+    pub fn resolve_elements(
+        &mut self,
+        mut resolve: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<(), BindingError> {
+        let mut resolved =
+            |element: &mut Option<String>, line: usize| -> Result<(), BindingError> {
+                if let Some(name) = element {
+                    *name = resolve(name).map_err(|message| BindingError { line, message })?;
+                }
+                Ok(())
+            };
+        for participant in &mut self.participants {
+            resolved(&mut participant.element, participant.line)?;
+        }
+        for (element, (_, first, _)) in self.rule_elements.iter_mut().zip(&self.rules) {
+            resolved(element, *first)?;
+        }
+        for requirement in &mut self.study.requirements {
+            resolved(&mut requirement.element, requirement.line)?;
+        }
+        Ok(())
+    }
+
+    /// How long the binding says to run, in plan ticks, when it says.
+    pub fn until(
+        &self,
+        units: &BTreeMap<String, Unit>,
+        nanos_per_tick: u64,
+    ) -> Result<Option<Time>, BindingError> {
+        let Some((value, label)) = &self.study.until else {
+            return Ok(None);
+        };
+        let unit = units.get(label).ok_or_else(|| BindingError {
+            line: 1,
+            message: format!("unit {label} is not in the unit table"),
+        })?;
+        let ticks = value * unit.factor.unwrap_or(1.0) * 1e9 / nanos_per_tick.max(1) as f64;
+        if !(1.0..1e15).contains(&ticks) || ticks.fract() != 0.0 {
+            return fail(1, "`run until` is not a whole number of ticks");
+        }
+        Ok(Some(ticks as Time))
     }
 
     /// Resolve the binding against its components into a plan that ends at
@@ -601,8 +817,9 @@ impl Binding {
         let mut implied = Vec::new();
         // The crossing events of each component already given to a rule.
         let mut taken: Vec<(String, String)> = Vec::new();
-        for (rule, first, last) in &self.rules {
+        for (index, (rule, first, last)) in self.rules.iter().enumerate() {
             let id = format!("{}.bind:{first}-{last}", self.name);
+            let element = self.rule_elements.get(index).cloned().flatten();
             match rule {
                 Rule::Threshold {
                     signal,
@@ -616,8 +833,12 @@ impl Binding {
                         signal: signal.clone(),
                         below: below.port.clone(),
                         scale: scale(below, signal, *first)?,
-                        event: event.clone(),
-                        to: to.clone(),
+                        then: Reaction::Send {
+                            event: event.clone(),
+                            to: to.clone(),
+                        },
+                        element,
+                        instead_of_crossing: false,
                     });
                 }
                 Rule::Crossing {
@@ -641,18 +862,20 @@ impl Binding {
                             && !taken.contains(&(owner.id.clone(), event.name.clone())))
                         .then_some((event, crossing))
                     }) else {
-                        return fail(
-                            *first,
-                            format!(
-                                "{} reports no{} crossing of {signal}; it must find the moment itself",
-                                signal.component,
-                                if taken.iter().any(|(id, _)| *id == owner.id) {
-                                    " further"
-                                } else {
-                                    ""
-                                }
-                            ),
-                        );
+                        // The component cannot find the moment itself, so the
+                        // rule is read on the clock instead: it acts at the
+                        // first communication point at which the signal is
+                        // below the level. The plan says so.
+                        plan.events.push(ThresholdRule {
+                            id,
+                            signal: signal.clone(),
+                            below: below.port.clone(),
+                            scale: scale(below, signal, *first)?,
+                            then: reaction(then),
+                            element,
+                            instead_of_crossing: true,
+                        });
+                        continue;
                     };
                     taken.push((owner.id.clone(), event.name.clone()));
                     let source = descriptors
@@ -681,18 +904,13 @@ impl Binding {
                     });
                     plan.emitted.push(EmittedRule {
                         id,
-                        element: source.and_then(|variable| variable.element.clone()),
+                        // The rule's own element, or else the attribute that
+                        // set its level.
+                        element: element
+                            .or_else(|| source.and_then(|variable| variable.element.clone())),
                         from: owner.id.clone(),
                         event: event.name.clone(),
-                        then: match then {
-                            Then::Send { event, to } => Reaction::Send {
-                                event: event.clone(),
-                                to: to.clone(),
-                            },
-                            Then::Record(label) => Reaction::Record {
-                                label: label.clone(),
-                            },
-                        },
+                        then: reaction(then),
                     });
                 }
                 Rule::StateOutput {
@@ -713,6 +931,7 @@ impl Binding {
                     }
                     plan.outputs.push(StateOutput {
                         id,
+                        element,
                         target: target.clone(),
                         selector: selector.clone(),
                         cases: lowered,
@@ -723,22 +942,214 @@ impl Binding {
                     plan.connections.push(Connection {
                         from: from.clone(),
                         to: to.clone(),
+                        element,
                     });
                 }
                 Rule::Record(ports) => recorded.extend(ports.iter().cloned()),
                 Rule::RecordTransitions => {}
             }
         }
-        // Without a `record` rule, record what the rules read and write.
-        for port in if recorded.is_empty() {
+        // Without a `record` rule, record what the rules read and write. What
+        // a measure reads is recorded either way.
+        let chosen = if recorded.is_empty() {
             implied
         } else {
             recorded
-        } {
+        };
+        for port in chosen.into_iter().chain(self.study.ports()) {
+            unit_of(&port, 1)?;
             if !plan.record.contains(&port) {
                 plan.record.push(port);
             }
         }
         Ok(plan)
+    }
+}
+
+fn number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        value.to_string()
+    }
+}
+
+impl fmt::Display for Quantity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.port)?;
+        match &self.unit {
+            Some(unit) => write!(f, " {unit}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A binding as `.bind` text. Reading the text back gives the same binding,
+/// with its rules placed on the lines printed here. A binding built in code is
+/// printed and read once so that its rules have lines to be named by.
+impl fmt::Display for Binding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tag = |element: &Option<String>| match element {
+            Some(element) => format!(" for \"{element}\""),
+            None => String::new(),
+        };
+        let rules = self
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, (rule, _, _))| {
+                (rule, tag(self.rule_elements.get(index).unwrap_or(&None)))
+            })
+            .collect::<Vec<_>>();
+        let (interval, unit) = &self.every;
+        let clock = format!("every {} {unit}", number(*interval));
+        writeln!(f, "binding {} {{", self.name)?;
+        for participant in &self.participants {
+            writeln!(
+                f,
+                "    {} is {} \"{}\"{}",
+                participant.alias,
+                participant.kind,
+                participant.target,
+                tag(&participant.element)
+            )?;
+        }
+        // Rules read on the clock stand inside its block.
+        let sampled = rules
+            .iter()
+            .filter(|(rule, _)| matches!(rule, Rule::Threshold { .. }))
+            .collect::<Vec<_>>();
+        let recorded = rules
+            .iter()
+            .any(|(rule, _)| matches!(rule, Rule::Record(_)));
+        if !sampled.is_empty() || !recorded {
+            writeln!(f, "\n    {clock} {{")?;
+            for (rule, tag) in &sampled {
+                if let Rule::Threshold {
+                    signal,
+                    below,
+                    event,
+                    to,
+                } = rule
+                {
+                    writeln!(f, "        when {signal} falls below {below}")?;
+                    writeln!(f, "            send {event} to {to}{tag}")?;
+                }
+            }
+            writeln!(f, "    }}")?;
+        }
+        let mut first_record = sampled.is_empty();
+        let mut previous = "";
+        for (rule, tag) in &rules {
+            let kind = match rule {
+                Rule::Threshold { .. } => continue,
+                Rule::Crossing { .. } => "when",
+                Rule::StateOutput { .. } | Rule::Connect { .. } => "move",
+                Rule::Record(_) | Rule::RecordTransitions => "record",
+            };
+            if kind != previous || kind == "when" {
+                writeln!(f)?;
+            }
+            previous = kind;
+            match rule {
+                Rule::Threshold { .. } => {}
+                Rule::Crossing {
+                    signal,
+                    below,
+                    then,
+                } => {
+                    writeln!(f, "    when {signal} crosses below {below}")?;
+                    match then {
+                        Then::Send { event, to } => {
+                            writeln!(f, "        send {event} to {to}{tag}")?
+                        }
+                        Then::Record(label) => writeln!(f, "        record {label}{tag}")?,
+                    }
+                }
+                Rule::StateOutput {
+                    target,
+                    selector,
+                    cases,
+                } => {
+                    writeln!(f, "    set {target} from {selector} {{")?;
+                    for (state, value) in cases {
+                        writeln!(f, "        {state} gives {value}")?;
+                    }
+                    writeln!(f, "    }}{tag}")?;
+                }
+                Rule::Connect { from, to } => writeln!(f, "    connect {from} to {to}{tag}")?,
+                Rule::Record(ports) => {
+                    let ports = ports
+                        .iter()
+                        .map(Port::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if first_record {
+                        writeln!(f, "    record {ports} {clock}{tag}")?;
+                    } else {
+                        writeln!(f, "    record {ports}{tag}")?;
+                    }
+                    first_record = false;
+                }
+                Rule::RecordTransitions => writeln!(f, "    record each transition{tag}")?,
+            }
+        }
+        let study = &self.study;
+        if study.until.is_some() || !study.measures.is_empty() {
+            writeln!(f)?;
+        }
+        if let Some((value, unit)) = &study.until {
+            writeln!(f, "    run until {} {unit}", number(*value))?;
+        }
+        for measure in &study.measures {
+            write!(f, "    measure {} is ", measure.name)?;
+            match &measure.kind {
+                MeasureKind::TimeOf(moment) => write!(f, "time of {moment}")?,
+                MeasureKind::At(port, None) => write!(f, "{port} at end")?,
+                MeasureKind::At(port, Some((value, unit))) => {
+                    write!(f, "{port} at {} {unit}", number(*value))?
+                }
+                MeasureKind::Minimum(port) => write!(f, "minimum of {port}")?,
+                MeasureKind::Maximum(port) => write!(f, "maximum of {port}")?,
+            }
+            match &measure.unit {
+                Some(unit) => writeln!(f, " in {unit}")?,
+                None => writeln!(f)?,
+            }
+        }
+        for requirement in &study.requirements {
+            let comparison = match requirement.comparison {
+                Comparison::AtLeast => "at least",
+                Comparison::AtMost => "at most",
+            };
+            let limit = match &requirement.limit {
+                Limit::Number(value, Some(unit)) => format!("{} {unit}", number(*value)),
+                Limit::Number(value, None) => number(*value),
+                Limit::Parameter(quantity) => quantity.to_string(),
+            };
+            writeln!(
+                f,
+                "    require {} {comparison} {limit}{}",
+                requirement.measure,
+                tag(&requirement.element)
+            )?;
+        }
+        if !study.cases.is_empty() {
+            writeln!(f)?;
+        }
+        for case in &study.cases {
+            if case.overrides.is_empty() {
+                writeln!(f, "    case {}", case.name)?;
+            } else {
+                let overrides = case
+                    .overrides
+                    .iter()
+                    .map(|(port, value)| format!("{port} is {}", number(*value)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                writeln!(f, "    case {} {{ {overrides} }}", case.name)?;
+            }
+        }
+        writeln!(f, "}}")
     }
 }

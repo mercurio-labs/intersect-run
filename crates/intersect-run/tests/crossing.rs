@@ -1,6 +1,6 @@
 use super::{
     compose::units,
-    coordinator::{manager, unit},
+    coordinator::{manager, manager_input, unit},
 };
 use intersect_run::{
     Time,
@@ -303,12 +303,22 @@ fn criterion() -> Result<Box<dyn Component>, ComponentError> {
 /// components' descriptors, then let `apply` give the battery its levels.
 fn run_study<B: Component + 'static>(
     source: &str,
-    mut battery: B,
+    battery: B,
     load: Box<dyn Component>,
     apply: impl FnOnce(&mut B, &Values) -> Result<(), ComponentError>,
 ) -> Result<SignalTrace, Box<dyn Error>> {
+    run_study_with(source, battery, load, manager()?, apply)
+}
+
+fn run_study_with<B: Component + 'static>(
+    source: &str,
+    mut battery: B,
+    load: Box<dyn Component>,
+    manager: Box<dyn Component>,
+    apply: impl FnOnce(&mut B, &Values) -> Result<(), ComponentError>,
+) -> Result<SignalTrace, Box<dyn Error>> {
     let binding = Binding::parse(source)?;
-    let (manager, criterion) = (manager()?, criterion()?);
+    let criterion = criterion()?;
     let plan = binding.plan(
         &[
             battery.describe(),
@@ -535,24 +545,11 @@ fn crossing_problems_are_reported_with_their_line() -> Outcome {
             .map(|error| error.to_string())
             .ok_or("the binding should not resolve")?)
     };
-    // The load finds no crossings of its own.
-    assert!(
-        resolve(&RESERVE.replace(
-            "when battery.charge crosses below criterion",
-            "when load.actualPower crosses below criterion"
-        ))?
-        .starts_with("line 10: load reports no crossing of load.actualPower")
-    );
     // A level that moves during the run cannot be given to the battery beforehand.
     assert!(
         resolve(&RESERVE.replace("criterion.reservePercent %", "load.actualPower"))?
             .starts_with("line 10: load.actualPower must be a parameter with a number")
     );
-    let third = RESERVE.replace(
-        "    set load",
-        "    when battery.charge crosses below criterion.minimumSeconds %\n        record Third\n    set load",
-    );
-    assert!(resolve(&third)?.contains("battery reports no further crossing"));
     let parse = |source: &str| Binding::parse(source).err().map(|error| error.to_string());
     assert!(
         parse("binding B { every 1 s { when a.b crosses below c.d send E to c } }")
@@ -636,8 +633,17 @@ fn the_shared_host_runs_a_binding_and_gives_a_bridged_component_its_levels() -> 
             "file": "ReserveBattery.fmu",
             "crossings": [{"signal": "charge", "below": "threshold", "indicator": "low"}]
         }},
+        "components": {"Quadrotor": {"engine": "fmi.cs@3", "file": "Quadrotor.fmu"}},
         "sysml": {}
     }))?;
+    // A component names its engine; the older `fmus` entries are still found.
+    assert_eq!(
+        catalog.fmu("catalog:Quadrotor")?.engine.as_deref(),
+        Some("fmi.cs@3")
+    );
+    assert!(
+        Catalog::resolves("component") && Catalog::resolves("fmu") && !Catalog::resolves("sysml")
+    );
     let entry = catalog.fmu("catalog:EventStation.ReserveBattery")?;
     assert_eq!(
         entry.bridge_arguments(),
@@ -935,5 +941,320 @@ fn an_fmu_returns_to_the_state_it_saved_and_names_its_file() -> Outcome {
         (42_500, &["low".to_owned()][..])
     );
     battery.terminate()?;
+    Ok(())
+}
+
+/// The reserve binding as a study: how long to run, what to measure, what the
+/// requirement asks, and the two designs to compare. Every rule says which
+/// model element it comes from.
+const STUDY: &str = r#"binding ReserveStudy {
+    battery is fmu "catalog:ReserveBattery" for "Demo::station::battery"
+    load is fmu "catalog:Load"
+    manager is sysml "Demo::PowerManager"
+    criterion is sysml "Demo::ChargeReserve"
+
+    when battery.charge crosses below manager.thresholdPercent %
+        send BatteryLow to manager for "Demo::PowerManager::conserve"
+
+    when battery.charge crosses below criterion.reservePercent %
+        record ReserveReached
+
+    set load.requestedPower from manager.state {
+        Normal gives manager.normalWatts W
+        LowPower gives manager.lowPowerWatts W
+    } for "Demo::station::command"
+    connect load.actualPower to battery.loadPower for "Demo::station::supply"
+
+    record battery.charge, load.actualPower every 1 s
+    record each transition
+
+    run until 340 s
+    measure reserveSeconds is time of ReserveReached in s
+    measure finalCharge is battery.charge at end in %
+    measure lowest is minimum of battery.charge
+    measure early is battery.charge at 10 s
+    require reserveSeconds at least criterion.minimumSeconds s for "Demo::ChargeReserve"
+    require finalCharge at most 50
+
+    case baseline
+    case early { manager.thresholdPercent is 25 }
+}
+"#;
+
+#[test]
+fn a_binding_prints_as_the_text_it_was_read_from() -> Outcome {
+    let binding = Binding::parse(STUDY)?;
+    assert_eq!(binding.to_string(), STUDY);
+    // The sampled form prints its clock block.
+    let sampled = "binding Sampled {
+    battery is fmu \"catalog:Battery\"
+    manager is sysml \"Demo::PowerManager\"
+
+    every 0.5 s {
+        when battery.charge falls below manager.thresholdPercent %
+            send BatteryLow to manager for \"Demo::low\"
+    }
+
+    connect battery.charge to battery.loadPower
+}
+";
+    assert_eq!(Binding::parse(sampled)?.to_string(), sampled);
+    // A binding changed in code prints, and reads back as what it now is.
+    let mut built = binding.clone();
+    built.name = "Built".into();
+    built.rule_elements[1] = Some("Demo::reserve".into());
+    built.study.cases.clear();
+    let read = Binding::parse(&built.to_string())?;
+    assert_eq!(read.name, "Built");
+    assert_eq!(read.rule_elements[1].as_deref(), Some("Demo::reserve"));
+    assert_eq!(read.study.measures, built.study.measures);
+    assert!(read.study.cases.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_rule_carries_the_model_element_it_comes_from_into_the_plan() -> Outcome {
+    let mut binding = Binding::parse(STUDY)?;
+    assert_eq!(
+        binding.rule_elements,
+        [
+            Some("Demo::PowerManager::conserve".into()),
+            None,
+            Some("Demo::station::command".into()),
+            Some("Demo::station::supply".into()),
+            None,
+            None
+        ]
+    );
+    // The host turns names into the keys its diagrams carry.
+    binding.resolve_elements(|name| Ok(format!("key:{name}")))?;
+    assert_eq!(
+        binding.participants[0].element.as_deref(),
+        Some("key:Demo::station::battery")
+    );
+    assert_eq!(
+        binding.study.requirements[0].element.as_deref(),
+        Some("key:Demo::ChargeReserve")
+    );
+    let refused =
+        Binding::parse(STUDY)?.resolve_elements(|name| Err(format!("{name} is not in the model")));
+    assert!(refused.is_err_and(
+        |error| error.to_string() == "line 2: Demo::station::battery is not in the model"
+    ));
+
+    let (battery, load, manager, criterion) = (
+        ReserveBattery::new(0.2, 0.1),
+        Load::new(),
+        manager()?,
+        criterion()?,
+    );
+    let plan = binding.plan(
+        &[
+            battery.describe(),
+            load.describe(),
+            manager.describe(),
+            criterion.describe(),
+        ],
+        &units(),
+        1_000_000,
+        340_000,
+    )?;
+    assert_eq!(
+        plan.emitted[0].element.as_deref(),
+        Some("key:Demo::PowerManager::conserve")
+    );
+    // With no element of its own, a crossing answers to what set its level.
+    assert_eq!(
+        plan.emitted[1].element.as_deref(),
+        Some("BatteryDemo::ChargeReserve::reservePercent")
+    );
+    assert_eq!(
+        plan.outputs[0].element.as_deref(),
+        Some("key:Demo::station::command")
+    );
+    assert_eq!(
+        plan.connections[0].element.as_deref(),
+        Some("key:Demo::station::supply")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_study_measures_each_case_and_judges_its_requirements() -> Outcome {
+    use intersect_run::study::{Comparison, Verdict};
+    let binding = Binding::parse(STUDY)?;
+    assert_eq!(binding.until(&units(), 1_000_000)?, Some(340_000));
+    let names = binding
+        .study
+        .cases
+        .iter()
+        .map(|case| case.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["baseline", "early"]);
+
+    let mut reports = Vec::new();
+    for case in &binding.study.cases {
+        // The host builds each participant with the values its case gives it.
+        let manager = intersect_run::state_machine::instantiate(
+            &manager_input(),
+            &case.parameters("manager"),
+        )?;
+        let criterion = criterion()?;
+        let (battery, load) = (ReserveBattery::new(0.0, 0.0), Load::new());
+        let study = binding.study.resolve(
+            &binding.name,
+            &[
+                battery.describe(),
+                load.describe(),
+                manager.describe(),
+                criterion.describe(),
+            ],
+            &units(),
+            1_000_000,
+        )?;
+        let trace = run_study_with(
+            STUDY,
+            battery,
+            Box::new(load),
+            manager,
+            |battery, levels| {
+                for (level, name) in battery
+                    .levels
+                    .iter_mut()
+                    .zip(["threshold", "reserveThreshold"])
+                {
+                    level.0 = levels[name].as_f64().unwrap_or(f64::NAN);
+                }
+                Ok(())
+            },
+        )?;
+        reports.push(study.judge(&case.name, &trace));
+    }
+    let [baseline, early] = reports.as_slice() else {
+        return Err("two cases".into());
+    };
+    // Switching at 20% reaches reserve at 242.5 s, short of the 300 s asked.
+    let reserve = &baseline.requirements[0];
+    assert_eq!(
+        (reserve.value, reserve.limit, reserve.verdict),
+        (Some(242.5), 300.0, Verdict::Fail)
+    );
+    assert_eq!(reserve.comparison, Comparison::AtLeast);
+    assert_eq!(reserve.id, "ReserveStudy.bind:27");
+    assert_eq!(reserve.element.as_deref(), Some("Demo::ChargeReserve"));
+    assert_eq!(baseline.verdict, Verdict::Fail);
+    // Switching at 25% reaches it at 317.5 s.
+    assert_eq!(early.requirements[0].value, Some(317.5));
+    assert_eq!(early.verdict, Verdict::Pass);
+    // Measures are stated in the unit asked for.
+    let value = |name: &str| {
+        baseline
+            .measures
+            .iter()
+            .find(|measure| measure.name == name)
+            .and_then(|measure| measure.value)
+    };
+    let final_charge = value("finalCharge").ok_or("a value")?;
+    assert!((final_charge - 5.125).abs() < 1e-9, "{final_charge}");
+    assert!((value("lowest").ok_or("a value")? - 0.05125).abs() < 1e-12);
+    assert!((value("early").ok_or("a value")? - 0.265).abs() < 1e-12);
+    assert_eq!(baseline.requirements[1].verdict, Verdict::Pass);
+    assert_eq!(
+        serde_json::to_value(&baseline.requirements[0])?["verdict"],
+        "fail"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_moment_that_never_comes_is_judged_by_how_long_the_run_was() -> Outcome {
+    use intersect_run::study::Verdict;
+    // A 200 s run ends above reserve. "At least 150 s" is settled; "at least
+    // 300 s" is not.
+    for (limit, verdict) in [(150, Verdict::Pass), (300, Verdict::Unknown)] {
+        let source = STUDY
+            .replace("run until 340 s", "run until 200 s")
+            .replace(
+                "at least criterion.minimumSeconds s",
+                &format!("at least {limit} s"),
+            )
+            .replace("    measure early is battery.charge at 10 s\n", "");
+        let binding = Binding::parse(&source)?;
+        let (battery, load, manager, criterion) = (
+            ReserveBattery::new(0.2, 0.1),
+            Load::new(),
+            manager()?,
+            criterion()?,
+        );
+        let descriptors = [
+            battery.describe(),
+            load.describe(),
+            manager.describe(),
+            criterion.describe(),
+        ];
+        let study = binding
+            .study
+            .resolve(&binding.name, &descriptors, &units(), 1_000_000)?;
+        let plan = binding.plan(&descriptors, &units(), 1_000_000, 200_000)?;
+        let trace = Coordinator::new(
+            plan,
+            vec![Box::new(battery), Box::new(load), manager, criterion],
+        )?
+        .run()?;
+        let report = study.judge("only", &trace);
+        assert_eq!(report.requirements[0].value, None);
+        assert_eq!(report.requirements[0].verdict, verdict);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_crossing_on_a_component_that_cannot_find_it_is_read_on_the_clock() -> Outcome {
+    // The battery declares two crossings. A third rule on the same signal has
+    // no detector left, so it is sampled, and the plan says so.
+    let third = RESERVE.replace(
+        "    set load",
+        "    when battery.charge crosses below manager.lowPowerWatts %\n        record Third\n\n    set load",
+    );
+    let binding = Binding::parse(&third)?;
+    let (battery, load, manager, criterion) = (
+        ReserveBattery::new(0.2, 0.1),
+        Load::new(),
+        manager()?,
+        criterion()?,
+    );
+    let plan = binding.plan(
+        &[
+            battery.describe(),
+            load.describe(),
+            manager.describe(),
+            criterion.describe(),
+        ],
+        &units(),
+        1_000_000,
+        340_000,
+    )?;
+    assert_eq!(plan.emitted.len(), 2);
+    assert_eq!(plan.events.len(), 1);
+    assert!(plan.events[0].instead_of_crossing);
+    let trace = Coordinator::new(
+        plan,
+        vec![Box::new(battery), Box::new(load), manager, criterion],
+    )?
+    .run()?;
+    // The battery reports 10% at 242.5 s; the sampled rule sees it at 243 s.
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "ReserveReached"),
+        Some(242_500)
+    );
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "Third"),
+        Some(243_000)
+    );
+    let locked = trace
+        .plan
+        .and_then(|plan| plan.locked)
+        .ok_or("the plan is recorded")?;
+    assert_eq!(locked["events"][0]["insteadOfCrossing"], true);
     Ok(())
 }

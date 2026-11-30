@@ -28,10 +28,16 @@ pub struct CatalogCrossing {
     pub indicator: String,
 }
 
-/// One FMU a binding can name as `catalog:NAME`.
+/// One component a binding can name as `catalog:NAME`: something with the
+/// component contract's shape that a host builds from a file. An FMU is the
+/// usual one.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogFmu {
+    /// The engine that runs the file, such as `fmi.cs@3`. Left out, the host
+    /// decides from the file.
+    #[serde(default)]
+    pub engine: Option<String>,
     /// Relative to the catalog file.
     pub file: String,
     /// Variable name to unit label, for variables whose unit the FMU omits.
@@ -68,6 +74,10 @@ impl CatalogFmu {
 /// What a binding's `catalog:` targets resolve to.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Catalog {
+    /// What `is component "catalog:NAME"` may name.
+    #[serde(default)]
+    pub components: BTreeMap<String, CatalogFmu>,
+    /// The older spelling, for `is fmu "catalog:NAME"`. Both are searched.
     #[serde(default)]
     pub fmus: BTreeMap<String, CatalogFmu>,
     /// Earlier catalogs also listed SysML files. Model files now reach a host
@@ -81,10 +91,17 @@ impl Catalog {
     pub fn fmu(&self, target: &str) -> Result<&CatalogFmu, String> {
         let name = target
             .strip_prefix("catalog:")
-            .ok_or_else(|| format!("fmu target {target:?} must be catalog:NAME"))?;
-        self.fmus
+            .ok_or_else(|| format!("target {target:?} must be catalog:NAME"))?;
+        self.components
             .get(name)
-            .ok_or_else(|| format!("the catalog has no FMU named {name}"))
+            .or_else(|| self.fmus.get(name))
+            .ok_or_else(|| format!("the catalog has no component named {name}"))
+    }
+
+    /// Whether a participant kind is one this catalog resolves: `component`,
+    /// or the older `fmu`.
+    pub fn resolves(kind: &str) -> bool {
+        matches!(kind, "component" | "fmu")
     }
 }
 

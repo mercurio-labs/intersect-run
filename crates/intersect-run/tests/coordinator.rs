@@ -123,12 +123,15 @@ impl Component for Battery {
 
 /// The engine input the KerML lowering produces for `BatteryDemo::PowerManager`.
 pub(super) fn manager() -> Result<Box<dyn Component>, ComponentError> {
+    state_machine::instantiate(&manager_input(), &Values::new())
+}
+
+pub(super) fn manager_input() -> Value {
     let parameter = |name: &str, value: i64| {
         json!({"name": name, "type": "int", "value": value,
                "element": format!("BatteryDemo::PowerManager::{name}")})
     };
-    state_machine::instantiate(
-        &json!({
+    json!({
             "id": "manager",
             "element": "BatteryDemo::PowerManager",
             "nanosPerTick": 1_000_000,
@@ -147,9 +150,7 @@ pub(super) fn manager() -> Result<Box<dyn Component>, ComponentError> {
                 parameter("normalWatts", 40),
                 parameter("lowPowerWatts", 10)
             ]
-        }),
-        &Values::new(),
-    )
+    })
 }
 
 /// `BatteryPower.bind` as a plan: one clock, one threshold rule, one
@@ -166,8 +167,7 @@ pub(super) fn plan() -> Value {
             "signal": "battery.charge",
             "below": "manager.thresholdPercent",
             "scale": 0.01,
-            "event": "BatteryLow",
-            "to": "manager"
+            "then": {"send": {"event": "BatteryLow", "to": "manager"}}
         }],
         "outputs": [{
             "id": "StateOutput-5",
@@ -325,11 +325,11 @@ fn a_plan_is_checked_against_the_descriptors_before_anything_runs() -> Outcome {
         ComponentError::UnknownVariable(port) if port == "battery.voltage"
     ));
     assert!(matches!(
-        refuse(&|plan| plan["events"][0]["event"] = json!("BatteryFull"), ms)?,
+        refuse(&|plan| plan["events"][0]["then"]["send"]["event"] = json!("BatteryFull"), ms)?,
         ComponentError::Input(message) if message.contains("does not accept")
     ));
     assert!(matches!(
-        refuse(&|plan| plan["events"][0]["to"] = json!("charger"), ms)?,
+        refuse(&|plan| plan["events"][0]["then"]["send"]["to"] = json!("charger"), ms)?,
         ComponentError::Input(message) if message.contains("unknown component")
     ));
     assert!(matches!(
