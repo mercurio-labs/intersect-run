@@ -1,6 +1,6 @@
 use intersect_run::{
     Budgets, Policy, Profile, RunError, TraceKind, TraceMetadata,
-    state_machine::{Chart, ChartSpec, Node, TimedEvent, Transition},
+    state_machine::{Chart, ChartSpec, Node, ScenarioLimits, TimedEvent, Transition},
 };
 use serde_json::json;
 
@@ -56,6 +56,11 @@ fn profile(end_time: u64) -> Profile {
     }
 }
 
+const LIMITS: ScenarioLimits = ScenarioLimits {
+    events: 16,
+    last_tick: 1_000,
+};
+
 fn input(at: u64, event: &str) -> TimedEvent {
     TimedEvent {
         at,
@@ -67,14 +72,17 @@ fn input(at: u64, event: &str) -> TimedEvent {
 fn deferred_trace_uses_parent_fallback_and_tracks_time_in_the_active_path() -> Result<(), RunError>
 {
     let chart = chart(false)?;
-    let scenario = chart.prepare_scenario(vec![
-        input(1, "Reset"),
-        input(2, "Boost"),
-        input(3, "Boost"),
-        input(4, "Reset"),
-        input(7, "Boost"),
-        input(9, "Unknown"),
-    ])?;
+    let scenario = chart.prepare_scenario(
+        vec![
+            input(1, "Reset"),
+            input(2, "Boost"),
+            input(3, "Boost"),
+            input(4, "Reset"),
+            input(7, "Boost"),
+            input(9, "Unknown"),
+        ],
+        LIMITS,
+    )?;
     assert_eq!(scenario.end(), 10);
     let trace = chart.run(
         &scenario,
@@ -144,7 +152,7 @@ fn deferred_trace_uses_parent_fallback_and_tracks_time_in_the_active_path() -> R
 #[test]
 fn immediate_events_at_one_tick_follow_input_order() -> Result<(), RunError> {
     let chart = chart(true)?;
-    let scenario = chart.prepare_scenario(vec![input(3, "Boost"), input(3, "Reset")])?;
+    let scenario = chart.prepare_scenario(vec![input(3, "Boost"), input(3, "Reset")], LIMITS)?;
     let trace = chart.run(
         &scenario,
         &profile(scenario.end()),
@@ -210,5 +218,38 @@ fn direct_dispatch_validates_event_time_and_preserves_state_after_a_guard_error(
             requested: 2
         })
     );
+    Ok(())
+}
+
+#[test]
+fn a_scenario_is_admitted_only_within_the_callers_limits() -> Result<(), RunError> {
+    let chart = chart(true)?;
+    let limits = ScenarioLimits {
+        events: 2,
+        last_tick: 5,
+    };
+    assert_eq!(
+        chart
+            .prepare_scenario(vec![input(5, "Boost"), input(5, "Reset")], limits)?
+            .end(),
+        6
+    );
+    assert!(
+        chart
+            .prepare_scenario(vec![input(6, "Boost")], limits)
+            .is_err()
+    );
+    let three = vec![input(1, "Boost"), input(2, "Reset"), input(3, "Boost")];
+    assert!(chart.prepare_scenario(three, limits).is_err());
+    let unbounded = ScenarioLimits {
+        events: 1,
+        last_tick: u64::MAX,
+    };
+    assert!(matches!(
+        chart
+            .prepare_scenario(vec![input(u64::MAX, "Boost")], unbounded)
+            .err(),
+        Some(RunError::TimeOverflow { .. })
+    ));
     Ok(())
 }
