@@ -9,6 +9,7 @@ pub mod numerics;
 mod parametric;
 pub mod signal_trace;
 pub mod state_machine;
+pub mod study;
 mod trace;
 
 pub use parametric::{CaseError, CaseOutcome, Parameters, RunCase, RunCases, run_cases};

@@ -65,6 +65,9 @@ impl std::fmt::Display for Port {
 pub struct Connection {
     pub from: Port,
     pub to: Port,
+    /// The model element the connection comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
 }
 
 fn one() -> f64 {
@@ -83,9 +86,18 @@ pub struct ThresholdRule {
     pub below: Port,
     #[serde(default = "one")]
     pub scale: f64,
-    pub event: String,
-    /// The component the event is delivered to.
-    pub to: String,
+    pub then: Reaction,
+    /// The model element the rule comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+    /// The binding asked for the moment of crossing, and the component that
+    /// owns the signal cannot find it, so the rule is read on the clock.
+    #[serde(
+        default,
+        rename = "insteadOfCrossing",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub instead_of_crossing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +113,9 @@ pub struct CaseValue {
 #[serde(deny_unknown_fields)]
 pub struct StateOutput {
     pub id: String,
+    /// The model element the rule comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
     pub target: Port,
     /// An enumerated variable, such as a state machine's `state`.
     pub selector: Port,
@@ -319,15 +334,13 @@ impl Coordinator {
             }
             self.variable(&rule.signal)?;
             self.variable(&rule.below)?;
-            if self
-                .descriptor(&rule.to)?
-                .event(&rule.event, EventDirection::In)
-                .is_none()
+            if let Reaction::Send { event, to } = &rule.then
+                && self
+                    .descriptor(to)?
+                    .event(event, EventDirection::In)
+                    .is_none()
             {
-                return Err(invalid(format!(
-                    "{} does not accept event {}",
-                    rule.to, rule.event
-                )));
+                return Err(invalid(format!("{to} does not accept event {event}")));
             }
         }
         for rule in &self.plan.emitted {
@@ -461,7 +474,26 @@ impl Coordinator {
                 let level = number(&rule.below, &self.get(&rule.below)?)? * rule.scale;
                 let below = number(&rule.signal, &self.get(&rule.signal)?)? < level;
                 if below && !armed.get(&rule.id).copied().unwrap_or(false) {
-                    fired.push((rule.id.as_str(), rule.event.as_str(), rule.to.as_str()));
+                    match &rule.then {
+                        Reaction::Send { event, to } => {
+                            fired.push((rule.id.as_str(), event.as_str(), to.as_str()));
+                        }
+                        Reaction::Record { label } => {
+                            let cause = Cause {
+                                element: rule.element.clone(),
+                                rule: Some(rule.id.clone()),
+                                label: None,
+                            };
+                            recorder.record_ports(
+                                now,
+                                EntryKind::EventEmitted,
+                                Some(&rule.signal.component),
+                                label,
+                                &[],
+                                Some(cause),
+                            )?;
+                        }
+                    }
                 }
                 armed.insert(rule.id.clone(), below);
             }

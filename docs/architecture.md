@@ -73,6 +73,31 @@ is matched to a crossing the signal's component declares; its level must be a
 parameter with a value, since it is fixed before the run. `record … every` may
 set the clock in place of an `every` block.
 
+A binding is also a value a program can build. It prints as `.bind` text, and
+the text reads back as the same binding with its rules on the printed lines,
+which is how a rule built in code gets the lines it is named by. A language
+package may generate a binding from a model this way; it never produces a plan
+or a coordinator. Each rule, like each participant, may end with
+`for "<model element>"`. The name is opaque here. A host resolves it with
+`resolve_elements`, and the plan and so the trace carry it.
+
+A crossing rule on a component that declares no crossing for that signal is
+read on the clock instead: it acts at the first communication point at which
+the signal is below the level. The plan marks such a rule `insteadOfCrossing`.
+
+`intersect_run::study` is what a binding measures and requires of a run:
+`run until`, `measure` (the time of a moment, a signal at the end or at a time,
+its minimum or maximum), `require` a measure to be at least or at most a number
+or a parameter, and `case`s that replace parameter values. A study is resolved
+against the components, which fixes each limit as a number in its measure's
+unit, and then judges a trace: pass, fail, or unknown when the run does not
+settle it. A host runs each case with the components built for it.
+
+A catalog names components. `is component "catalog:NAME"` is the participant
+kind for anything a host builds from a file, with the catalog saying which
+engine runs it; `is fmu` and the catalog's `fmus` are the older spelling of
+the same thing.
+
 `intersect_run::binding_host` is what every binding host does once it has
 resolved the participants: state the units a catalog gives, resolve the binding
 into a plan, give each bridged component its levels, and run. It also holds the
