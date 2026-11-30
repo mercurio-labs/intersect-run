@@ -8,8 +8,9 @@
 //! A component that may return early is stepped before the others. When it
 //! stops short, the others advance to the same tick, the events it emitted are
 //! handled there, and the step resumes toward the same communication point.
-//! Two components stopping short at different ticks would need one of them
-//! rolled back, which is refused.
+//! When two of them stop at different ticks, those that went past the earlier
+//! one are returned to where they were and stepped to it instead. That needs
+//! each to be able to save its state; one that cannot is refused.
 
 use crate::{
     RunError, Time,
@@ -19,13 +20,13 @@ use crate::{
     },
     signal_trace::{EntryKind, PlanRef, SignalRecorder, SignalTrace},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One variable of one component, written `component.variable`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Port {
     pub component: String,
     pub variable: String,
@@ -47,13 +48,19 @@ impl TryFrom<String> for Port {
     }
 }
 
+impl From<Port> for String {
+    fn from(port: Port) -> Self {
+        port.to_string()
+    }
+}
+
 impl std::fmt::Display for Port {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}", self.component, self.variable)
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
     pub from: Port,
@@ -67,7 +74,7 @@ fn one() -> f64 {
 /// Send an event when a signal first falls below a level. The rule fires on
 /// entry into the region below the level, including at the first sample, and
 /// re-arms when the signal is at or above it again.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThresholdRule {
     pub id: String,
@@ -81,7 +88,7 @@ pub struct ThresholdRule {
     pub to: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseValue {
     pub from: Port,
@@ -90,7 +97,7 @@ pub struct CaseValue {
 }
 
 /// Write an input from the value selected by another component's state.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateOutput {
     pub id: String,
@@ -102,7 +109,7 @@ pub struct StateOutput {
 }
 
 /// What to do when a component emits an event.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Reaction {
     /// Deliver an event to another component.
@@ -112,7 +119,7 @@ pub enum Reaction {
 }
 
 /// React to an event a component emits during a step, at the tick it reports.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmittedRule {
     pub id: String,
@@ -129,7 +136,7 @@ pub struct EmittedRule {
 /// A value a parameter must hold for the plan to mean what it says, such as
 /// the level of a crossing. The host gives it to the component when it builds
 /// it; the coordinator checks it once the component is initialized.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Level {
     pub parameter: Port,
@@ -138,7 +145,7 @@ pub struct Level {
 
 /// A compiled composition: who runs together, on what clock, and how values
 /// and events move between them.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Plan {
     pub name: String,
@@ -163,6 +170,10 @@ pub struct Plan {
     /// The variables written to the trace.
     #[serde(default)]
     pub record: Vec<Port>,
+    /// The digest each component must have, by component. A plan read back
+    /// from a trace carries these, and is refused against anything else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub components: BTreeMap<String, String>,
 }
 
 struct Member {
@@ -212,6 +223,21 @@ impl Coordinator {
                 .is_some()
             {
                 return Err(invalid(format!("two components are named {id}")));
+            }
+        }
+        for (id, expected) in &plan.components {
+            let found = members
+                .get(id)
+                .ok_or_else(|| invalid(format!("the plan names unknown component {id}")))?
+                .component
+                .describe()
+                .digest
+                .as_deref();
+            if found != Some(expected.as_str()) {
+                return Err(invalid(format!(
+                    "{id} is not the component this plan was locked against: expected {expected}, found {}",
+                    found.unwrap_or("no digest")
+                )));
             }
         }
         let coordinator = Self { plan, members };
@@ -375,10 +401,26 @@ impl Coordinator {
     /// Run the plan from tick zero to its end and return the trace.
     pub fn run(mut self) -> Result<SignalTrace, ComponentError> {
         let plan = self.plan.clone();
+        // Lock the plan: record it with the digest of every component that
+        // has one, and name the whole by its content.
+        let mut locked = plan.clone();
+        locked.digest = None;
+        for (id, member) in &self.members {
+            if let Some(digest) = &member.component.describe().digest {
+                locked.components.insert(id.clone(), digest.clone());
+            }
+        }
+        let locked = serde_json::to_value(&locked)
+            .map_err(|error| invalid(format!("the plan cannot be recorded: {error}")))?;
         let mut recorder = SignalRecorder::new(
             Some(PlanRef {
                 name: plan.name.clone(),
-                digest: plan.digest.clone(),
+                // A digest the host gave, such as its binding source's, stands.
+                digest: plan
+                    .digest
+                    .clone()
+                    .or_else(|| Some(crate::component::digest(&locked))),
+                locked: Some(locked),
             }),
             plan.nanos_per_tick,
         );
@@ -531,52 +573,101 @@ impl Coordinator {
             // Those that may stop short go first, so the rest can follow them.
             let mut order = self.members.iter_mut().collect::<Vec<_>>();
             order.sort_by_key(|(_, member)| !member.component.describe().time.early_return);
-            let mut reached = next;
-            let mut advanced: Option<&String> = None;
-            for (id, member) in order {
-                let until = reached
-                    .checked_mul(member.ratio)
-                    .ok_or(RunError::TimeOverflow {
-                        now: reached,
-                        delay: member.ratio,
-                    })?;
-                let result = member.component.step(until)?;
+            let leaders = order
+                .iter()
+                .filter(|(_, member)| member.component.describe().time.early_return)
+                .count();
+            // With more than one, any of them may stop before the others. Each
+            // that can remembers where it is, so it can be brought back.
+            let restorable = |member: &Member| {
                 let descriptor = member.component.describe();
-                for event in result.events {
-                    if descriptor.event(&event, EventDirection::Out).is_none() {
-                        return Err(invalid(format!("{id} emitted undeclared event {event}")));
+                descriptor.time.early_return
+                    && descriptor.supports(crate::component::Capability::SaveState)
+            };
+            if leaders > 1 {
+                for (_, member) in order.iter_mut() {
+                    if restorable(member) {
+                        member.component.save_state()?;
                     }
-                    emitted.push((id.clone(), event));
                 }
-                match result.reason {
-                    StepReason::Terminated => {
-                        return Err(invalid(format!(
-                            "{id} terminated at tick {}",
-                            result.reached
-                        )));
+            }
+            let mut reached = next;
+            // A second pass runs only after a rollback, to the tick the
+            // earliest stop of the first pass reached.
+            for pass in 0..2 {
+                let mut overshot: Vec<String> = Vec::new();
+                let mut stepped: Vec<(String, Time)> = Vec::new();
+                for (id, member) in order.iter_mut() {
+                    let until =
+                        reached
+                            .checked_mul(member.ratio)
+                            .ok_or(RunError::TimeOverflow {
+                                now: reached,
+                                delay: member.ratio,
+                            })?;
+                    let result = member.component.step(until)?;
+                    let descriptor = member.component.describe();
+                    for event in result.events {
+                        if descriptor.event(&event, EventDirection::Out).is_none() {
+                            return Err(invalid(format!("{id} emitted undeclared event {event}")));
+                        }
+                        emitted.push(((*id).clone(), event));
                     }
-                    _ if result.reached == until => {}
-                    StepReason::EarlyReturn
-                        if descriptor.time.early_return
-                            && result.reached < until
-                            && result.reached >= now * member.ratio
-                            && result.reached.is_multiple_of(member.ratio) =>
-                    {
-                        if let Some(earlier) = advanced {
+                    match result.reason {
+                        StepReason::Terminated => {
                             return Err(invalid(format!(
-                                "{id} stopped at an earlier tick than {earlier} had already reached; coordinating that needs saved state"
+                                "{id} terminated at tick {}",
+                                result.reached
                             )));
                         }
-                        reached = result.reached / member.ratio;
+                        _ if result.reached == until => {}
+                        StepReason::EarlyReturn
+                            if descriptor.time.early_return
+                                && result.reached < until
+                                && result.reached >= now * member.ratio
+                                && result.reached.is_multiple_of(member.ratio) =>
+                        {
+                            // Everything stepped so far went further than this.
+                            overshot.extend(stepped.iter().map(|(id, _)| id.clone()));
+                            reached = result.reached / member.ratio;
+                        }
+                        _ => {
+                            return Err(invalid(format!(
+                                "{id} reported tick {} for a step to {until}",
+                                result.reached
+                            )));
+                        }
                     }
-                    _ => {
+                    stepped.push(((*id).clone(), reached));
+                    if !descriptor.time.early_return && !overshot.is_empty() {
+                        // Followers are stepped last, so this cannot happen.
                         return Err(invalid(format!(
-                            "{id} reported tick {} for a step to {until}",
-                            result.reached
+                            "{id} was stepped before a component that stopped early"
                         )));
                     }
                 }
-                advanced = Some(id);
+                if overshot.is_empty() {
+                    break;
+                }
+                // Some went past the earliest stop. Bring those back, forget
+                // what they reported on the way, and step everything to it.
+                if pass == 1 {
+                    return Err(invalid(format!(
+                        "the components did not agree on tick {reached} after being brought back"
+                    )));
+                }
+                for (id, member) in order.iter_mut() {
+                    if !overshot.contains(*id) {
+                        continue;
+                    }
+                    if !restorable(member) {
+                        return Err(invalid(format!(
+                            "a component stopped at tick {reached}, earlier than {id} had already reached, and {id} cannot save its state"
+                        )));
+                    }
+                    member.component.restore_state()?;
+                }
+                emitted.retain(|(id, _)| !overshot.contains(id));
             }
             stalled = if reached == now { stalled + 1 } else { 0 };
             if stalled > 10 {

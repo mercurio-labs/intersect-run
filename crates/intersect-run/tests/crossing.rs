@@ -6,8 +6,9 @@ use intersect_run::{
     Time,
     bridge::{BridgeComponent, ProcessTransport, fmpy_command},
     component::{
-        Causality, Component, ComponentError, Crossing, Delivery, Descriptor, EventDecl,
-        EventDirection, StepReason, StepResult, TimeSpec, ValueType, Values, Variability, Variable,
+        Capability, Causality, Component, ComponentError, Crossing, Delivery, Descriptor,
+        EventDecl, EventDirection, StepReason, StepResult, TimeSpec, ValueType, Values,
+        Variability, Variable,
     },
     compose::{Binding, Rule, Then},
     constants,
@@ -71,9 +72,23 @@ struct ReserveBattery {
     charge: f64,
     load: f64,
     now: Time,
+    /// What `save_state` remembered: levels crossed, charge and time.
+    saved: Option<([bool; 2], f64, Time)>,
 }
 
 impl ReserveBattery {
+    /// A second battery for the same run, already under load, that can be
+    /// brought back to where it was.
+    fn named(id: &str, load: f64, restorable: bool) -> Self {
+        let mut battery = Self::new(0.2, 0.1);
+        battery.descriptor.id = id.into();
+        battery.load = load;
+        if restorable {
+            battery.descriptor.capabilities = vec![Capability::SaveState];
+        }
+        battery
+    }
+
     fn new(threshold: f64, reserve: f64) -> Self {
         let event = |name: &str, below: &str| EventDecl {
             name: name.into(),
@@ -110,11 +125,26 @@ impl ReserveBattery {
             charge: 0.285,
             load: 0.0,
             now: 0,
+            saved: None,
         }
     }
 }
 
 impl Component for ReserveBattery {
+    fn save_state(&mut self) -> Result<(), ComponentError> {
+        self.saved = Some((self.levels.map(|level| level.2), self.charge, self.now));
+        Ok(())
+    }
+    fn restore_state(&mut self) -> Result<(), ComponentError> {
+        let (below, charge, now) = self
+            .saved
+            .ok_or(ComponentError::Lifecycle("nothing saved"))?;
+        for (level, below) in self.levels.iter_mut().zip(below) {
+            level.2 = below;
+        }
+        (self.charge, self.now) = (charge, now);
+        Ok(())
+    }
     fn describe(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -712,5 +742,198 @@ fn the_shared_host_runs_a_binding_and_gives_a_bridged_component_its_levels() -> 
         moment(&trace, EntryKind::EventEmitted, "ReserveReached"),
         Some(242_500)
     );
+    Ok(())
+}
+
+/// Two batteries that each stop at their own crossings. `slow` is stepped
+/// first and passes the tick at which `quick` then stops, so it is brought
+/// back and stepped to that tick instead.
+fn two_batteries(restorable: bool) -> Result<SignalTrace, ComponentError> {
+    let rule = |from: &str| {
+        json!({"id": format!("{from}-low"), "from": from, "event": "low",
+               "then": {"record": {"label": format!("{from} low")}}})
+    };
+    let plan = serde_json::from_value(json!({
+        "name": "TwoBatteries",
+        "nanosPerTick": 1_000_000,
+        "step": 1000,
+        "end": 120_000,
+        "emitted": [rule("alpha"), rule("beta")],
+        "record": ["alpha.charge", "beta.charge"]
+    }))
+    .map_err(|error| ComponentError::Input(error.to_string()))?;
+    Coordinator::new(
+        plan,
+        vec![
+            // 16 W reaches 20% at 106.25 s; 40 W reaches it at 42.5 s.
+            Box::new(ReserveBattery::named("alpha", 16.0, restorable)),
+            Box::new(ReserveBattery::named("beta", 40.0, restorable)),
+        ],
+    )?
+    .run()
+}
+
+#[test]
+fn a_component_that_went_past_another_s_stop_is_brought_back_to_it() -> Outcome {
+    let trace = two_batteries(true)?;
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "beta low"),
+        Some(42_500)
+    );
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "alpha low"),
+        Some(106_250)
+    );
+    // At beta's stop, alpha holds what it had at that tick, not at 43 s.
+    let alpha = trace
+        .signals
+        .iter()
+        .find(|signal| signal.component == "alpha")
+        .ok_or("alpha is recorded")?
+        .id;
+    let at = |time| trace.at(time)[&alpha].as_f64().ok_or("a number");
+    assert!((at(42_500)? - (0.285 - 0.0008 * 42.5)).abs() < 1e-12);
+    assert!((at(43_000)? - (0.285 - 0.0008 * 43.0)).abs() < 1e-12);
+    assert!((at(120_000)? - (0.285 - 0.0008 * 120.0)).abs() < 1e-12);
+    // Each event is recorded once, though alpha was stepped twice.
+    let emitted = trace
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::EventEmitted)
+        .count();
+    // beta's two crossings and alpha's first; alpha's reserve is past the end.
+    assert_eq!(emitted, 3);
+    Ok(())
+}
+
+#[test]
+fn without_saved_state_two_different_stops_are_refused() {
+    let refused = two_batteries(false);
+    assert!(matches!(
+        refused,
+        Err(ComponentError::Input(message)) if message.contains("alpha cannot save its state")
+    ));
+}
+
+#[test]
+fn a_trace_carries_its_plan_and_the_plan_runs_again_to_the_same_trace() -> Outcome {
+    let first = study(RESERVE, true)?;
+    let reference = first.plan.clone().ok_or("the trace names its plan")?;
+    let locked = reference.locked.ok_or("the plan is recorded")?;
+    assert!(
+        reference
+            .digest
+            .is_some_and(|digest| digest.starts_with("sha256:"))
+    );
+    // The manager and the requirement are named by the content of their inputs.
+    assert!(
+        locked["components"]["manager"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("sha256:"))
+    );
+    assert!(locked["components"]["criterion"].is_string());
+    assert_eq!(
+        locked["levels"][0],
+        json!({"parameter": "battery.threshold", "value": 0.2})
+    );
+
+    // The plan alone, with the same components, gives the same trace.
+    let plan: intersect_run::coordinator::Plan = serde_json::from_value(locked.clone())?;
+    let again = Coordinator::new(
+        plan,
+        vec![
+            Box::new(ReserveBattery::new(0.2, 0.1)),
+            Box::new(Load::new()),
+            manager()?,
+            criterion()?,
+        ],
+    )?
+    .run()?;
+    assert_eq!(serde_json::to_value(&again)?, serde_json::to_value(&first)?);
+
+    // Against a component that is not the one it was locked with, it is refused.
+    let mut other = locked;
+    other["components"]["manager"] = json!("sha256:0000");
+    let plan: intersect_run::coordinator::Plan = serde_json::from_value(other)?;
+    let refused = Coordinator::new(
+        plan,
+        vec![
+            Box::new(ReserveBattery::new(0.2, 0.1)),
+            Box::new(Load::new()),
+            manager()?,
+            criterion()?,
+        ],
+    );
+    assert!(refused.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("manager is not the component this plan was locked against")
+    }));
+    Ok(())
+}
+
+#[test]
+fn a_state_machine_returns_to_the_state_it_saved() -> Outcome {
+    let mut manager = manager()?;
+    manager.initialize(0)?;
+    manager.step(1_000)?;
+    manager.save_state()?;
+    assert_eq!(manager.deliver("BatteryLow")?, Delivery::Applied);
+    manager.step(5_000)?;
+    assert_eq!(manager.get(&["state"])?["state"], json!("LowPower"));
+    manager.restore_state()?;
+    assert_eq!(manager.get(&["state"])?["state"], json!("Normal"));
+    // Time came back too: it can be stepped to a tick before the one it left.
+    manager.step(2_000)?;
+    assert_eq!(manager.deliver("BatteryLow")?, Delivery::Applied);
+    Ok(())
+}
+
+/// The study's FMI 3.0 battery, brought back to a saved state. Needs the same
+/// environment as the test above.
+#[test]
+#[ignore = "needs FMPy and the EventStation FMUs"]
+fn an_fmu_returns_to_the_state_it_saved_and_names_its_file() -> Outcome {
+    let python = std::env::var("INTERSECT_FMPY_PYTHON")?;
+    let fmu = std::env::var("INTERSECT_RESERVE_BATTERY_FMU")?;
+    let mut command = fmpy_command(Path::new(&python), Path::new(&fmu), "battery", 1_000_000);
+    command.args(["--crossing", "charge:threshold:low"]);
+    let mut battery = BridgeComponent::connect(ProcessTransport::spawn(command)?, &Values::new())?;
+    assert!(battery.describe().supports(Capability::SaveState));
+    assert!(
+        battery
+            .describe()
+            .digest
+            .as_deref()
+            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+    );
+    battery.parameters(&[("threshold".to_owned(), json!(0.2))].into())?;
+    battery.initialize(0)?;
+    battery.set(&[("loadPower".to_owned(), json!(40.0))].into())?;
+    let charge = |battery: &BridgeComponent<ProcessTransport>| -> Result<f64, Box<dyn Error>> {
+        Ok(battery.get(&["charge"])?["charge"]
+            .as_f64()
+            .ok_or("a number")?)
+    };
+    battery.step(10_000)?;
+    battery.save_state()?;
+    let at_ten = charge(&battery)?;
+    // Past its crossing at 42.5 s, where it stops and raises `low`.
+    let stopped = battery.step(60_000)?;
+    assert_eq!(
+        (stopped.reached, stopped.events.as_slice()),
+        (42_500, &["low".to_owned()][..])
+    );
+    battery.restore_state()?;
+    assert_eq!(charge(&battery)?, at_ten);
+    // From there it runs the same way again, crossing included.
+    assert_eq!(battery.step(20_000)?.reached, 20_000);
+    assert!((charge(&battery)? - (0.285 - 0.002 * 20.0)).abs() < 1e-6);
+    let again = battery.step(60_000)?;
+    assert_eq!(
+        (again.reached, again.events.as_slice()),
+        (42_500, &["low".to_owned()][..])
+    );
+    battery.terminate()?;
     Ok(())
 }

@@ -6,7 +6,8 @@
 //! member fails the call.
 //!
 //! Requests carry an `op`: `describe`, `parameters`, `initialize`, `set`,
-//! `get`, `deliver`, `step`, `explain` and `terminate`.
+//! `get`, `deliver`, `step`, `saveState`, `restoreState`, `explain` and
+//! `terminate`.
 
 use crate::{
     Time,
@@ -154,6 +155,24 @@ impl<T: Transport> Component for BridgeComponent<T> {
             events: reply.events,
             reason: reply.reason,
         })
+    }
+
+    fn save_state(&mut self) -> Result<(), ComponentError> {
+        if !self.descriptor.supports(Capability::SaveState) {
+            return Err(ComponentError::Unsupported(
+                "the bridged component cannot save its state",
+            ));
+        }
+        self.request(json!({"op": "saveState"})).map(drop)
+    }
+
+    fn restore_state(&mut self) -> Result<(), ComponentError> {
+        if !self.descriptor.supports(Capability::SaveState) {
+            return Err(ComponentError::Unsupported(
+                "the bridged component cannot restore a state",
+            ));
+        }
+        self.request(json!({"op": "restoreState"})).map(drop)
     }
 
     fn explain(&self) -> Option<Cause> {

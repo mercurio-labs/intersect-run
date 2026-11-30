@@ -41,6 +41,10 @@ pub struct CatalogFmu {
     /// outputs mean, so the catalog does.
     #[serde(default)]
     pub crossings: Vec<CatalogCrossing>,
+    /// How to make the file, in words or as a command. A host shows it when
+    /// the file is missing: an FMU is built, and is rarely kept with a project.
+    #[serde(default)]
+    pub build: Option<String>,
 }
 
 impl CatalogFmu {

@@ -595,6 +595,7 @@ impl Binding {
             levels: Vec::new(),
             outputs: Vec::new(),
             record: Vec::new(),
+            components: BTreeMap::new(),
         };
         let mut recorded = Vec::new();
         let mut implied = Vec::new();

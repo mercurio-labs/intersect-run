@@ -19,6 +19,11 @@ pub struct PlanRef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// The plan itself, as it ran: the clock, every rule and level, and the
+    /// digest each component had. With the same components it runs again to
+    /// the same trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +182,7 @@ impl SignalTrace {
             Some(PlanRef {
                 name: trace.header.profile.name.clone(),
                 digest: trace.header.metadata.model_digest.clone(),
+                locked: None,
             }),
             trace.header.profile.nanos_per_tick,
         );

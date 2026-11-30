@@ -12,6 +12,8 @@ autotests = false
 intersect-run-catalog = { path = "../intersect-run-catalog", version = "0.1.0-alpha.2" }
 serde.workspace = true
 serde_json.workspace = true
+# Digests of locked plans and engine inputs.
+sha2.workspace = true
 
 [[test]]
 name = "all"

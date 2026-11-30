@@ -58,6 +58,7 @@ fn drive(
         Some(PlanRef {
             name: "stopwatch".into(),
             digest: None,
+            locked: None,
         }),
         descriptor.time.nanos_per_tick,
     );
@@ -185,7 +186,7 @@ fn the_chart_descriptor_declares_locals_events_and_element_keys() -> Outcome {
     let watch = ChartComponent::new(serde_json::from_value::<ChartInput>(stopwatch())?)?;
     let descriptor = watch.describe();
     assert!(descriptor.supports(Capability::Explain));
-    assert!(!descriptor.supports(Capability::SaveState));
+    assert!(descriptor.supports(Capability::SaveState));
     let state = descriptor.variable("state").ok_or("state is declared")?;
     assert_eq!(state.causality, Causality::Local);
     assert_eq!(
@@ -214,7 +215,7 @@ fn the_chart_descriptor_declares_locals_events_and_element_keys() -> Outcome {
         wire["time"],
         json!({"nanosPerTick": 1_000_000, "earlyReturn": false})
     );
-    assert_eq!(wire["capabilities"], json!(["explain"]));
+    assert_eq!(wire["capabilities"], json!(["explain", "saveState"]));
     assert_eq!(
         wire["variables"][0],
         json!({
@@ -414,7 +415,8 @@ fn a_version_1_trace_is_read_through_a_supplied_signal_table() -> Outcome {
         v2.plan,
         Some(PlanRef {
             name: "stopwatch".into(),
-            digest: Some("sha256:0123".into())
+            digest: Some("sha256:0123".into()),
+            locked: None,
         })
     );
     assert_eq!(v2.entries.len(), v1.entries.len());

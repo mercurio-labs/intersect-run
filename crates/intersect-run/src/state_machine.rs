@@ -114,6 +114,7 @@ impl Scenario {
     }
 }
 
+#[derive(Clone)]
 pub struct State {
     owner: Arc<()>,
     active: Vec<StateId>,
