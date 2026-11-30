@@ -1,4 +1,5 @@
 mod component;
+mod coordinator;
 mod coupled_ode;
 mod kernel;
 mod numerics;
