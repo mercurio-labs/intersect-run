@@ -1,0 +1,180 @@
+//! Handwritten shared half of a binding host: what every host does once it
+//! has resolved a binding's participants to components.
+//!
+//! A host decides what a participant kind means and builds the components.
+//! This module then completes their descriptors with the units a catalog
+//! states, resolves the binding into a plan, gives each bridged component the
+//! levels the plan asks for, and runs the coordinator. It knows no language
+//! and no unit: both arrive as data.
+
+use crate::{
+    Time,
+    bridge::{BridgeComponent, Transport},
+    component::{Component, ComponentError, Descriptor, Unit, Values},
+    compose::Binding,
+    coordinator::Coordinator,
+    signal_trace::SignalTrace,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// `indicator` is the Boolean output a component raises once `signal` is at or
+/// below the level held by the parameter `below`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogCrossing {
+    pub signal: String,
+    pub below: String,
+    pub indicator: String,
+}
+
+/// One FMU a binding can name as `catalog:NAME`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogFmu {
+    /// Relative to the catalog file.
+    pub file: String,
+    /// Variable name to unit label, for variables whose unit the FMU omits.
+    #[serde(default)]
+    pub units: BTreeMap<String, String>,
+    /// The crossings the FMU finds itself. An FMU does not say what its
+    /// outputs mean, so the catalog does.
+    #[serde(default)]
+    pub crossings: Vec<CatalogCrossing>,
+}
+
+impl CatalogFmu {
+    /// The arguments that tell the FMPy bridge which crossings to report.
+    pub fn bridge_arguments(&self) -> Vec<String> {
+        self.crossings
+            .iter()
+            .flat_map(|crossing| {
+                [
+                    "--crossing".to_owned(),
+                    format!(
+                        "{}:{}:{}",
+                        crossing.signal, crossing.below, crossing.indicator
+                    ),
+                ]
+            })
+            .collect()
+    }
+}
+
+/// What a binding's `catalog:` targets resolve to.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Catalog {
+    #[serde(default)]
+    pub fmus: BTreeMap<String, CatalogFmu>,
+    /// Earlier catalogs also listed SysML files. Model files now reach a host
+    /// another way, so this is accepted and unused.
+    #[serde(default, rename = "sysml")]
+    _sysml: serde_json::Value,
+}
+
+impl Catalog {
+    /// The entry a participant target of the form `catalog:NAME` names.
+    pub fn fmu(&self, target: &str) -> Result<&CatalogFmu, String> {
+        let name = target
+            .strip_prefix("catalog:")
+            .ok_or_else(|| format!("fmu target {target:?} must be catalog:NAME"))?;
+        self.fmus
+            .get(name)
+            .ok_or_else(|| format!("the catalog has no FMU named {name}"))
+    }
+}
+
+/// A component as a host built it. A bridged one is kept by its own type until
+/// the plan is known, since the plan may give it levels.
+pub enum Built<T: Transport> {
+    Bridged(Box<BridgeComponent<T>>),
+    Other(Box<dyn Component>),
+}
+
+impl<T: Transport> Built<T> {
+    pub fn describe(&self) -> &Descriptor {
+        match self {
+            Self::Bridged(component) => component.describe(),
+            Self::Other(component) => component.describe(),
+        }
+    }
+}
+
+/// One participant, in the binding's order, with the units a catalog states
+/// for its variables.
+pub struct Resolved<T: Transport> {
+    pub component: Built<T>,
+    pub units: BTreeMap<String, String>,
+}
+
+fn problem(message: String) -> ComponentError {
+    ComponentError::Input(message)
+}
+
+/// Resolve the binding against its components and run it to `end` ticks.
+/// `units` is every unit label the binding, a catalog or a descriptor uses.
+pub fn run<T: Transport + 'static>(
+    binding: &Binding,
+    participants: Vec<Resolved<T>>,
+    units: &BTreeMap<String, Unit>,
+    nanos_per_tick: u64,
+    end: Time,
+) -> Result<SignalTrace, ComponentError> {
+    let mut descriptors = Vec::new();
+    for participant in &participants {
+        // A catalog may state a unit the component left out. It only informs
+        // how the binding is resolved; a unit the component declares wins.
+        let mut descriptor = participant.component.describe().clone();
+        for (variable, label) in &participant.units {
+            let id = descriptor.id.clone();
+            let unit = units
+                .get(label)
+                .ok_or_else(|| problem(format!("{id}: catalog unit {label} is not known")))?;
+            let target = descriptor
+                .variables
+                .iter_mut()
+                .find(|known| known.name == *variable)
+                .ok_or_else(|| {
+                    problem(format!("{id}: catalog names unknown variable {variable}"))
+                })?;
+            match &target.unit {
+                None => target.unit = Some(unit.clone()),
+                Some(own) if own.label == *label => {}
+                Some(own) => {
+                    return Err(problem(format!(
+                        "{id}: catalog unit {label} for {variable} conflicts with its own unit {}",
+                        own.label
+                    )));
+                }
+            }
+        }
+        descriptors.push(descriptor);
+    }
+    let plan = binding.plan(
+        &descriptors.iter().collect::<Vec<_>>(),
+        units,
+        nanos_per_tick,
+        end,
+    )?;
+    // A crossing's level is fixed before the run, so it is given to the
+    // component that watches for it now, before the coordinator initializes it.
+    let mut ready: Vec<Box<dyn Component>> = Vec::new();
+    for participant in participants {
+        ready.push(match participant.component {
+            Built::Bridged(mut bridged) => {
+                let levels: Values = plan
+                    .levels
+                    .iter()
+                    .filter(|level| level.parameter.component == bridged.describe().id)
+                    .map(|level| (level.parameter.variable.clone(), level.value.into()))
+                    .collect();
+                if !levels.is_empty() {
+                    bridged.parameters(&levels)?;
+                }
+                bridged
+            }
+            Built::Other(component) => component,
+        });
+    }
+    Coordinator::new(plan, ready)?.run()
+}

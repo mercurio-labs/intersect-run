@@ -593,3 +593,124 @@ fn the_reserve_study_runs_its_fmus_to_the_published_times() -> Outcome {
     }
     Ok(())
 }
+
+/// A host hands its resolved participants to the shared runner, which states
+/// catalog units, plans, applies levels and runs.
+#[test]
+fn the_shared_host_runs_a_binding_and_gives_a_bridged_component_its_levels() -> Outcome {
+    use intersect_run::binding_host::{self, Built, Catalog, Resolved};
+    use std::{cell::RefCell, rc::Rc};
+
+    let catalog: Catalog = serde_json::from_value(json!({
+        "fmus": {"EventStation.ReserveBattery": {
+            "file": "ReserveBattery.fmu",
+            "crossings": [{"signal": "charge", "below": "threshold", "indicator": "low"}]
+        }},
+        "sysml": {}
+    }))?;
+    let entry = catalog.fmu("catalog:EventStation.ReserveBattery")?;
+    assert_eq!(
+        entry.bridge_arguments(),
+        ["--crossing", "charge:threshold:low"]
+    );
+    assert!(catalog.fmu("EventStation.ReserveBattery").is_err());
+    assert!(catalog.fmu("catalog:Missing").is_err());
+
+    /// A battery behind a bridge: every call arrives as one request.
+    struct Far {
+        battery: ReserveBattery,
+        given: Rc<RefCell<serde_json::Value>>,
+    }
+    impl intersect_run::bridge::Transport for Far {
+        fn call(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+            let text = |error: ComponentError| error.to_string();
+            Ok(match request["op"].as_str().unwrap_or_default() {
+                "describe" => json!({"descriptor": self.battery.describe()}),
+                "parameters" => {
+                    *self.given.borrow_mut() = request["values"].clone();
+                    for (level, name) in self
+                        .battery
+                        .levels
+                        .iter_mut()
+                        .zip(["threshold", "reserveThreshold"])
+                    {
+                        level.0 = request["values"][name]
+                            .as_f64()
+                            .ok_or("a level is missing")?;
+                    }
+                    json!({})
+                }
+                "initialize" => self
+                    .battery
+                    .initialize(0)
+                    .map(|()| json!({}))
+                    .map_err(text)?,
+                "set" => {
+                    let values = serde_json::from_value(request["values"].clone())
+                        .map_err(|e| e.to_string())?;
+                    self.battery
+                        .set(&values)
+                        .map(|()| json!({}))
+                        .map_err(text)?
+                }
+                "get" => {
+                    let names = request["names"].as_array().ok_or("names")?;
+                    let names = names
+                        .iter()
+                        .filter_map(|name| name.as_str())
+                        .collect::<Vec<_>>();
+                    json!({"values": self.battery.get(&names).map_err(text)?})
+                }
+                "step" => {
+                    let result = self
+                        .battery
+                        .step(request["until"].as_u64().ok_or("until")?)
+                        .map_err(text)?;
+                    json!({"reached": result.reached, "events": result.events,
+                           "reason": if result.reason == StepReason::EarlyReturn { "earlyReturn" } else { "reached" }})
+                }
+                "terminate" => json!({}),
+                other => return Err(format!("unexpected request {other}")),
+            })
+        }
+    }
+
+    let given = Rc::new(RefCell::new(json!(null)));
+    let far = Far {
+        battery: ReserveBattery::new(0.0, 0.0),
+        given: Rc::clone(&given),
+    };
+    let battery = BridgeComponent::connect(far, &Values::new())?;
+    let other = |component: Box<dyn Component>| Resolved::<Far> {
+        component: Built::Other(component),
+        units: Default::default(),
+    };
+    let trace = binding_host::run(
+        &Binding::parse(RESERVE)?,
+        vec![
+            Resolved {
+                component: Built::Bridged(Box::new(battery)),
+                units: Default::default(),
+            },
+            other(Box::new(Load::new())),
+            other(manager()?),
+            other(criterion()?),
+        ],
+        &units(),
+        1_000_000,
+        340_000,
+    )?;
+    assert_eq!(
+        *given.borrow(),
+        json!({"threshold": 0.2, "reserveThreshold": 0.1})
+    );
+    assert_eq!(
+        moment(&trace, EntryKind::EventDelivered, "BatteryLow"),
+        Some(42_500)
+    );
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "ReserveReached"),
+        Some(242_500)
+    );
+    Ok(())
+}
