@@ -1,12 +1,12 @@
 use super::coordinator::{manager, plan};
 use intersect_run::{
-    bridge::{BridgeComponent, ProcessTransport, Transport},
+    bridge::{BridgeComponent, ProcessTransport, Transport, fmpy_command},
     component::{Causality, Component, ComponentError, Delivery, StepReason, Values},
     coordinator::{Coordinator, Plan},
     signal_trace::EntryKind,
 };
 use serde_json::{Value, json};
-use std::{cell::RefCell, error::Error, process::Command, rc::Rc};
+use std::{cell::RefCell, error::Error, path::Path, process::Command, rc::Rc};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -104,9 +104,8 @@ fn a_process_that_cannot_start_or_answer_is_an_error_not_a_hang() {
 fn the_battery_fmu_and_its_manager_reproduce_the_recorded_transition() -> Outcome {
     let python = std::env::var("INTERSECT_FMPY_PYTHON")?;
     let fmu = std::env::var("INTERSECT_BATTERY_FMU")?;
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/bridges/fmpy_bridge.py");
-    let mut command = Command::new(python);
-    command.args(["-B", script, &fmu, "--id", "battery"]);
+    // The runner is started from the copy built into the crate.
+    let command = fmpy_command(Path::new(&python), Path::new(&fmu), "battery", 1_000_000);
     let battery = BridgeComponent::connect(ProcessTransport::spawn(command)?, &Values::new())?;
 
     let descriptor = battery.describe().clone();
