@@ -3,6 +3,10 @@
 //! Adapters supply linked identities, guard evaluation, and the time and budget
 //! policy. State paths, event selection, and clock accounting are shared here.
 
+mod component;
+
+pub use component::{ChartComponent, ChartElements, ChartInput, ENGINE_ID, instantiate};
+
 use crate::{
     EventEffect, Input, Profile, RunError, Semantics, StepContext, Time, Trace, TraceMetadata,
     run_traced,
@@ -301,6 +305,16 @@ impl Chart {
         self.clock_state.is_some_and(|id| Self::active(state, id))
     }
 
+    /// Ticks accumulated in the clock state up to the state's current tick.
+    fn elapsed(&self, state: &State) -> Time {
+        state.elapsed
+            + if self.is_timing(state) {
+                state.now - state.since
+            } else {
+                0
+            }
+    }
+
     pub fn prepare_scenario(&self, events: Vec<TimedEvent>) -> Result<Scenario, RunError> {
         if events.len() > 1_000 || events.iter().any(|event| event.at > 86_400_000) {
             return Err(error("Chart scenario exceeds time or event limits"));
@@ -473,12 +487,7 @@ impl Semantics for Run<'_> {
     }
 
     fn observe(&self, state: &State) -> Result<Value, RunError> {
-        let elapsed = state.elapsed
-            + if self.chart.is_timing(state) {
-                state.now - state.since
-            } else {
-                0
-            };
+        let elapsed = self.chart.elapsed(state);
         let active = state
             .active
             .iter()
