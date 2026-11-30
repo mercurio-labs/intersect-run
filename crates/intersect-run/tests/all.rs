@@ -1,5 +1,6 @@
 mod bridge;
 mod component;
+mod compose;
 mod coordinator;
 mod coupled_ode;
 mod kernel;
