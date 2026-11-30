@@ -15,7 +15,7 @@ type Outcome = Result<(), Box<dyn Error>>;
 
 /// An ideal energy store: `der(charge) = -loadPower / capacity`, as in the
 /// battery example's Modelica source. Its tick is one millisecond.
-struct Battery {
+pub(super) struct Battery {
     descriptor: Descriptor,
     capacity: f64,
     charge: f64,
@@ -23,7 +23,7 @@ struct Battery {
     now: Time,
 }
 
-fn unit(label: &str, base: &[(&str, i8)]) -> Option<Unit> {
+pub(super) fn unit(label: &str, base: &[(&str, i8)]) -> Option<Unit> {
     Some(Unit {
         label: label.into(),
         base: base
@@ -36,7 +36,7 @@ fn unit(label: &str, base: &[(&str, i8)]) -> Option<Unit> {
 }
 
 impl Battery {
-    fn new(nanos_per_tick: u64) -> Self {
+    pub(super) fn new(nanos_per_tick: u64) -> Self {
         let variable = |name: &str, causality, unit| Variable {
             name: name.into(),
             causality,
