@@ -1,4 +1,5 @@
 //! Handwritten language-neutral discrete-event execution kernel.
+pub mod bridge;
 pub mod component;
 pub mod coordinator;
 pub mod coupled_ode;

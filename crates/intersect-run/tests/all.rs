@@ -1,3 +1,4 @@
+mod bridge;
 mod component;
 mod coordinator;
 mod coupled_ode;
