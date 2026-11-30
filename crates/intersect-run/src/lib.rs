@@ -5,7 +5,6 @@ pub mod component;
 pub mod compose;
 pub mod constants;
 pub mod coordinator;
-pub mod coupled_ode;
 pub mod numerics;
 mod parametric;
 pub mod signal_trace;

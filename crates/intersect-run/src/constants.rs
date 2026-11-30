@@ -91,8 +91,10 @@ pub fn instantiate(
             "fixed values take no instance parameters".into(),
         ));
     }
-    let input: ConstantsInput = serde_json::from_value(input.clone())
+    let digest = crate::component::digest(input);
+    let mut input: ConstantsInput = serde_json::from_value(input.clone())
         .map_err(|error| ComponentError::Input(error.to_string()))?;
+    input.digest.get_or_insert(digest);
     Ok(Box::new(ConstantsComponent::new(input)?))
 }
 

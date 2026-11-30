@@ -120,6 +120,8 @@ pub struct ChartComponent {
     hooks: Option<Box<dyn ChartHooks>>,
     guard: Option<Guard>,
     phase: Phase,
+    /// The state and variables last remembered by `save_state`.
+    saved: Option<(State, Values)>,
 }
 
 impl ChartComponent {
@@ -218,7 +220,7 @@ impl ChartComponent {
                 nanos_per_tick: input.nanos_per_tick,
                 early_return: false,
             },
-            capabilities: vec![Capability::Explain],
+            capabilities: vec![Capability::Explain, Capability::SaveState],
             variables,
             events,
         };
@@ -233,6 +235,7 @@ impl ChartComponent {
             hooks: None,
             guard: None,
             phase: Phase::Instantiated,
+            saved: None,
         })
     }
 
@@ -297,6 +300,16 @@ impl ChartComponent {
     }
 }
 
+/// Read an engine input. One that names no digest is named by its content,
+/// so a trace can say exactly what ran.
+fn read(input: &Value) -> Result<ChartInput, ComponentError> {
+    let mut read =
+        ChartInput::deserialize(input).map_err(|error| ComponentError::Input(error.to_string()))?;
+    read.digest
+        .get_or_insert_with(|| crate::component::digest(input));
+    Ok(read)
+}
+
 /// Registry factory for [`ENGINE_ID`]. The input is a [`ChartInput`];
 /// `parameters` may replace the values of the parameters it declares. A chart
 /// that names guards or effects needs [`instantiate_with`].
@@ -304,9 +317,7 @@ pub fn instantiate(
     input: &Value,
     parameters: &Values,
 ) -> Result<Box<dyn Component>, ComponentError> {
-    let input =
-        ChartInput::deserialize(input).map_err(|error| ComponentError::Input(error.to_string()))?;
-    let component = ChartComponent::new(input)?.with_parameters(parameters)?;
+    let component = ChartComponent::new(read(input)?)?.with_parameters(parameters)?;
     if component.needs_hooks() {
         return Err(ComponentError::Unsupported(
             "this chart names guards or effects and no hooks were supplied",
@@ -322,10 +333,8 @@ pub fn instantiate_with(
     parameters: &Values,
     hooks: Box<dyn ChartHooks>,
 ) -> Result<Box<dyn Component>, ComponentError> {
-    let input =
-        ChartInput::deserialize(input).map_err(|error| ComponentError::Input(error.to_string()))?;
     Ok(Box::new(
-        ChartComponent::new(input)?
+        ChartComponent::new(read(input)?)?
             .with_parameters(parameters)?
             .with_hooks(hooks),
     ))
@@ -382,6 +391,23 @@ impl Component for ChartComponent {
             values.insert((*name).into(), value);
         }
         Ok(values)
+    }
+
+    fn save_state(&mut self) -> Result<(), ComponentError> {
+        let state = self.ready()?.clone();
+        self.saved = Some((state, self.variables.clone()));
+        Ok(())
+    }
+
+    fn restore_state(&mut self) -> Result<(), ComponentError> {
+        self.ready()?;
+        let (state, variables) = self
+            .saved
+            .clone()
+            .ok_or(ComponentError::Lifecycle("no state was saved"))?;
+        self.phase = Phase::Ready(state);
+        self.variables = variables;
+        Ok(())
     }
 
     fn deliver(&mut self, event: &str) -> Result<Delivery, ComponentError> {

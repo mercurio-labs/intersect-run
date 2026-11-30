@@ -13,6 +13,18 @@ use std::{
     fmt,
 };
 
+/// A digest of JSON data as `sha256:<hex>`, for naming an engine input or a
+/// locked plan by its content.
+pub fn digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(value.to_string().as_bytes());
+    let hex = hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{hex}")
+}
+
 /// Variable names and portable values. The component checks types.
 pub type Values = BTreeMap<String, Value>;
 
@@ -363,6 +375,21 @@ pub trait Component {
 
     /// Advance to at most `until`.
     fn step(&mut self, until: Time) -> Result<StepResult, ComponentError>;
+
+    /// Remember the component as it is now, replacing what it remembered
+    /// before. For components that declare `SaveState`.
+    fn save_state(&mut self) -> Result<(), ComponentError> {
+        Err(ComponentError::Unsupported(
+            "this component cannot save its state",
+        ))
+    }
+
+    /// Return to the state last remembered, time included.
+    fn restore_state(&mut self) -> Result<(), ComponentError> {
+        Err(ComponentError::Unsupported(
+            "this component cannot restore a state",
+        ))
+    }
 
     /// The cause of the last change, for components that declare `Explain`.
     fn explain(&self) -> Option<Cause> {

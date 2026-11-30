@@ -13,6 +13,7 @@ FMI 3.0 FMU with event mode: the FMU stops its step at the crossing and the
 bridge reports the output's name as an emitted event.
 """
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -74,10 +75,19 @@ class Fmu:
                 found = self.variables.get(crossing[role])
                 if found is None or found.causality != causality or TYPES[found.type] != kind:
                     raise ValueError(f"{crossing[role]} is not a {kind} {causality} of the FMU")
+        # An FMU that can hand over its whole state can be brought back to an
+        # earlier time, which a coordinator needs when another component stops
+        # before it.
+        self.restorable = bool(getattr(self.description.coSimulation, "canGetAndSetFMUstate", False))
+        with open(path, "rb") as file:
+            digest = "sha256:" + hashlib.sha256(file.read()).hexdigest()
+        self.saved = None
         self.descriptor = {
             "id": instance,
             "kind": f"fmi.cs@{self.version}",
-            "digest": None,
+            # The file's own digest: a trace names exactly which FMU ran.
+            "digest": digest,
+            "capabilities": ["saveState"] if self.restorable else [],
             "time": {"nanosPerTick": nanos_per_tick, "earlyReturn": bool(self.crossings)},
             "variables": declared,
             "events": [
@@ -200,6 +210,26 @@ class Fmu:
             ticks = min(until, max(self.ticks, round(reached * 1e9 / self.nanos))) if early else until
             self.ticks, self.time = ticks, (reached if early else target)
             return {"reached": ticks, "events": events, "reason": "earlyReturn" if ticks < until else "reached"}
+        if op in ("saveState", "restoreState"):
+            if not self.restorable:
+                raise ValueError("this FMU cannot save its state")
+            get, put, free = (
+                (self.fmu.getFMUstate, self.fmu.setFMUstate, self.fmu.freeFMUstate)
+                if self.version == "2"
+                else (self.fmu.getFMUState, self.fmu.setFMUState, self.fmu.freeFMUState)
+            )
+            if op == "saveState":
+                if self.saved is not None:
+                    free(self.saved[0])
+                # The bridge's own bookkeeping is part of where the FMU is.
+                self.saved = (get(), self.ticks, self.time, list(self.active))
+            else:
+                if self.saved is None:
+                    raise ValueError("no state was saved")
+                put(self.saved[0])
+                _, self.ticks, self.time, active = self.saved
+                self.active = list(active)
+            return {}
         if op == "terminate":
             self.fmu.terminate()
             self.ready = False
