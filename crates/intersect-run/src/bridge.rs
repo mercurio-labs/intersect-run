@@ -144,6 +144,7 @@ mod process {
     use serde_json::Value;
     use std::{
         io::{BufRead, BufReader, Write},
+        path::Path,
         process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     };
 
@@ -190,6 +191,21 @@ mod process {
         }
     }
 
+    /// The FMPy runner, so a host can start it without a checkout of this crate.
+    pub const FMPY_BRIDGE: &str = include_str!("../bridges/fmpy_bridge.py");
+
+    /// The command that runs one FMI 2.0 Co-Simulation FMU as a bridged
+    /// component. `python` must have FMPy installed.
+    pub fn fmpy_command(python: &Path, fmu: &Path, instance: &str, nanos_per_tick: u64) -> Command {
+        let mut command = Command::new(python);
+        command
+            .args(["-B", "-c", FMPY_BRIDGE])
+            .arg(fmu)
+            .args(["--id", instance, "--nanos-per-tick"])
+            .arg(nanos_per_tick.to_string());
+        command
+    }
+
     impl Drop for ProcessTransport {
         fn drop(&mut self) {
             // The process may already have exited after `terminate`.
@@ -200,4 +216,4 @@ mod process {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use process::ProcessTransport;
+pub use process::{FMPY_BRIDGE, ProcessTransport, fmpy_command};
