@@ -6,7 +6,8 @@
 mod component;
 
 pub use component::{
-    ChartComponent, ChartElements, ChartInput, ChartParameter, ENGINE_ID, instantiate,
+    ChartComponent, ChartElements, ChartHookNames, ChartHooks, ChartInput, ChartParameter,
+    ENGINE_ID, instantiate, instantiate_with,
 };
 
 use crate::{
@@ -248,17 +249,30 @@ impl Chart {
         event: Option<EventId>,
         guard: &Guard<'_>,
     ) -> Result<Option<usize>, RunError> {
+        self.select_by(state, event, &|source, index| {
+            let transition = &self.transitions[index];
+            guard(
+                &self.names[source.0],
+                &transition.event,
+                &self.names[transition.to.0],
+            )
+        })
+    }
+
+    /// Select the first allowed transition for an event, checking a leaf
+    /// before its parent. `allow` receives the source state and the transition.
+    fn select_by(
+        &self,
+        state: &State,
+        event: Option<EventId>,
+        allow: &dyn Fn(StateId, usize) -> Result<bool, RunError>,
+    ) -> Result<Option<usize>, RunError> {
         let Some(event) = event else { return Ok(None) };
         for id in state.active.iter().rev() {
             let Some(&index) = self.lookup.get(&(*id, event)) else {
                 continue;
             };
-            let transition = &self.transitions[index];
-            if guard(
-                &self.names[id.0],
-                &transition.event,
-                &self.names[transition.to.0],
-            )? {
+            if allow(*id, index)? {
                 return Ok(Some(index));
             }
         }
