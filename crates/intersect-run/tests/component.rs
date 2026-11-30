@@ -452,3 +452,75 @@ fn units_compare_by_dimension_and_ignore_labels() {
     assert!(!watt.same_dimension(&percent));
     assert!(percent.same_dimension(&unit("1", &[], None)));
 }
+
+#[test]
+fn chart_parameters_are_fixed_readable_and_replaceable_per_instance() -> Outcome {
+    let mut input = stopwatch();
+    input["parameters"] = json!([
+        {"name": "lapLimit", "type": "int", "value": 3, "element": "Watch::Stopwatch::lapLimit"},
+        {"name": "tolerance", "type": "real", "value": 0.5,
+         "unit": {"label": "s", "base": {"s": 1}}}
+    ]);
+    let registry = registry()?;
+    let mut watch = registry.instantiate(state_machine::ENGINE_ID, &input, &Values::new())?;
+    let limit = watch
+        .describe()
+        .variable("lapLimit")
+        .ok_or("lapLimit is declared")?;
+    assert_eq!(limit.causality, Causality::Parameter);
+    assert_eq!(limit.start, Some(json!(3)));
+    assert_eq!(limit.element.as_deref(), Some("Watch::Stopwatch::lapLimit"));
+    watch.initialize(0)?;
+    assert_eq!(
+        watch.get(&["lapLimit", "tolerance", "state"])?,
+        Values::from([
+            ("lapLimit".into(), json!(3)),
+            ("tolerance".into(), json!(0.5)),
+            ("state".into(), json!("idle")),
+        ])
+    );
+    assert_eq!(
+        watch.set(&Values::from([("lapLimit".into(), json!(4))])),
+        Err(ComponentError::NotWritable("lapLimit".into()))
+    );
+
+    let replaced = Values::from([("lapLimit".into(), json!(5))]);
+    let mut other = registry.instantiate(state_machine::ENGINE_ID, &input, &replaced)?;
+    other.initialize(0)?;
+    assert_eq!(other.get(&["lapLimit"])?["lapLimit"], json!(5));
+    let start = other
+        .describe()
+        .variable("lapLimit")
+        .and_then(|variable| variable.start.clone());
+    assert_eq!(start, Some(json!(5)));
+
+    let wrong = Values::from([("lapLimit".into(), json!("many"))]);
+    assert!(matches!(
+        registry
+            .instantiate(state_machine::ENGINE_ID, &input, &wrong)
+            .err(),
+        Some(ComponentError::Type(_))
+    ));
+    let unknown = Values::from([("limit".into(), json!(3))]);
+    assert_eq!(
+        registry
+            .instantiate(state_machine::ENGINE_ID, &input, &unknown)
+            .err(),
+        Some(ComponentError::UnknownVariable("limit".into()))
+    );
+    input["parameters"][0]["value"] = json!(1.5);
+    assert!(matches!(
+        registry
+            .instantiate(state_machine::ENGINE_ID, &input, &Values::new())
+            .err(),
+        Some(ComponentError::Type(_))
+    ));
+    input["parameters"][0] = json!({"name": "state", "type": "int", "value": 1});
+    assert!(matches!(
+        registry
+            .instantiate(state_machine::ENGINE_ID, &input, &Values::new())
+            .err(),
+        Some(ComponentError::Descriptor(_))
+    ));
+    Ok(())
+}
