@@ -327,6 +327,28 @@ impl SignalRecorder {
         self.push(time, kind, component, label, ids, cause)
     }
 
+    /// Append an entry whose values come from several components. Each value
+    /// names the component and variable it was read from.
+    pub fn record_ports(
+        &mut self,
+        time: Time,
+        kind: EntryKind,
+        component: Option<&str>,
+        label: &str,
+        values: &[(crate::coordinator::Port, Value)],
+        cause: Option<Cause>,
+    ) -> Result<(), ComponentError> {
+        let mut ids = BTreeMap::new();
+        for (port, value) in values {
+            let id = self
+                .index
+                .get(&(port.component.clone(), port.variable.clone()))
+                .ok_or_else(|| ComponentError::UnknownVariable(port.to_string()))?;
+            ids.insert(*id, value.clone());
+        }
+        self.push(time, kind, component, label, ids, cause)
+    }
+
     fn push(
         &mut self,
         time: Time,
