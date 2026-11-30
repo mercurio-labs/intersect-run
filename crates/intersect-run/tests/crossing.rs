@@ -332,6 +332,29 @@ fn the_reserve_binding_parses_crossings_and_takes_its_clock_from_record() -> Out
     let binding = Binding::parse(RESERVE)?;
     assert_eq!(binding.every, (1.0, "s".into()));
     assert_eq!(binding.participants.len(), 4);
+    // A participant may say which model element it stands for.
+    let placed = Binding::parse(&RESERVE.replace(
+        "\"catalog:EventStation.Load\"",
+        "\"catalog:EventStation.Load\" for \"BatteryDemo::station::load\"",
+    ))?;
+    let elements = placed
+        .participants
+        .iter()
+        .map(|participant| participant.element.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        elements,
+        [None, Some("BatteryDemo::station::load"), None, None]
+    );
+    let unquoted = Binding::parse(&RESERVE.replace(
+        "\"catalog:EventStation.Load\"",
+        "\"catalog:EventStation.Load\" for station",
+    ));
+    assert!(unquoted.is_err_and(|error| {
+        error
+            .to_string()
+            .starts_with("line 3: expected a quoted model element")
+    }));
     let thens = binding
         .rules
         .iter()

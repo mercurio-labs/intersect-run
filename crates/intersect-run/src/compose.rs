@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! binding BatteryPower {
-//!     battery is fmu "catalog:Battery"
+//!     battery is fmu "catalog:Battery" for "BatteryDemo::station::battery"
 //!     manager is sysml "BatteryDemo::PowerManager"
 //!
 //!     every 1 s {
@@ -31,7 +31,8 @@
 //! ```
 //!
 //! Parsing needs nothing but the text. A participant's kind and target are
-//! opaque here: the host resolves them to components. Turning a binding into a
+//! opaque here: the host resolves them to components. So is the model element
+//! a participant stands `for`, which the host turns into the component's key. Turning a binding into a
 //! plan needs those components' descriptors and a table of units, both supplied
 //! by the host. This module knows no unit of its own.
 
@@ -79,6 +80,10 @@ pub struct Participant {
     /// What kind of thing the target is, such as `fmu` or `sysml`.
     pub kind: String,
     pub target: String,
+    /// The model element the participant stands for, as written after `for`.
+    /// It is opaque here: the host resolves it and gives the component its
+    /// key, so the participant's values can be shown on that element.
+    pub element: Option<String>,
     pub line: usize,
 }
 
@@ -447,6 +452,17 @@ impl Binding {
                     return fail(parser.line(), "expected a quoted target");
                 };
                 parser.at += 1;
+                // `for` belongs to this participant only on the same line.
+                let element = if parser.is_word("for") && parser.line() == parser.previous_line() {
+                    parser.at += 1;
+                    let Some(Token::Text(element)) = parser.peek().cloned() else {
+                        return fail(parser.line(), "expected a quoted model element after `for`");
+                    };
+                    parser.at += 1;
+                    Some(element)
+                } else {
+                    None
+                };
                 if participants.iter().any(|known| known.alias == alias) {
                     return fail(line, format!("two participants are named {alias}"));
                 }
@@ -454,6 +470,7 @@ impl Binding {
                     alias,
                     kind,
                     target,
+                    element,
                     line,
                 });
             }
