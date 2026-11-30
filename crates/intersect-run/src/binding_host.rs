@@ -132,19 +132,15 @@ fn problem(message: String) -> ComponentError {
     ComponentError::Input(message)
 }
 
-/// Resolve the binding against its components and run it to `end` ticks.
-/// `units` is every unit label the binding, a catalog or a descriptor uses.
-pub fn run<T: Transport + 'static>(
-    binding: &Binding,
-    participants: Vec<Resolved<T>>,
+/// The participants' descriptors, completed with the units a catalog states.
+/// A catalog may state a unit the component left out. It only informs how the
+/// binding and its study are resolved; a unit the component declares wins.
+pub fn descriptors<T: Transport>(
+    participants: &[Resolved<T>],
     units: &BTreeMap<String, Unit>,
-    nanos_per_tick: u64,
-    end: Time,
-) -> Result<SignalTrace, ComponentError> {
+) -> Result<Vec<Descriptor>, ComponentError> {
     let mut descriptors = Vec::new();
-    for participant in &participants {
-        // A catalog may state a unit the component left out. It only informs
-        // how the binding is resolved; a unit the component declares wins.
+    for participant in participants {
         let mut descriptor = participant.component.describe().clone();
         for (variable, label) in &participant.units {
             let id = descriptor.id.clone();
@@ -171,6 +167,19 @@ pub fn run<T: Transport + 'static>(
         }
         descriptors.push(descriptor);
     }
+    Ok(descriptors)
+}
+
+/// Resolve the binding against its components and run it to `end` ticks.
+/// `units` is every unit label the binding, a catalog or a descriptor uses.
+pub fn run<T: Transport + 'static>(
+    binding: &Binding,
+    participants: Vec<Resolved<T>>,
+    units: &BTreeMap<String, Unit>,
+    nanos_per_tick: u64,
+    end: Time,
+) -> Result<SignalTrace, ComponentError> {
+    let descriptors = descriptors(&participants, units)?;
     let plan = binding.plan(
         &descriptors.iter().collect::<Vec<_>>(),
         units,
