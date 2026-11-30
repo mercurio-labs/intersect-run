@@ -260,7 +260,8 @@ fn criterion() -> Result<Box<dyn Component>, ComponentError> {
             "element": "BatteryDemo::ChargeReserve",
             "nanosPerTick": 1_000_000,
             "parameters": [
-                {"name": "reservePercent", "type": "int", "value": 10},
+                {"name": "reservePercent", "type": "int", "value": 10,
+                 "element": "BatteryDemo::ChargeReserve::reservePercent"},
                 {"name": "minimumSeconds", "type": "int", "value": 300}
             ]
         }),
@@ -391,6 +392,17 @@ fn the_reserve_study_reaches_reserve_at_the_time_the_battery_reports() -> Outcom
         assert_eq!(
             delivered.element.as_deref(),
             Some("BatteryDemo::PowerManager::conserve")
+        );
+        // The recorded moment answers to the attribute that set its level.
+        let reached = trace
+            .entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::EventEmitted)
+            .and_then(|entry| entry.cause.clone())
+            .ok_or("the moment has no cause")?;
+        assert_eq!(
+            reached.element.as_deref(),
+            Some("BatteryDemo::ChargeReserve::reservePercent")
         );
         // The load changes at the crossing, not at the next recording point.
         let power = trace

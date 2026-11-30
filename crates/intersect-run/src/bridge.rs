@@ -70,6 +70,30 @@ impl<T: Transport> BridgeComponent<T> {
             .map(drop)
     }
 
+    /// Say which model elements the component and its variables realise. The
+    /// far side may not know the model it stands for, as an FMU does not; the
+    /// host that placed it in a composition does. A key already declared by
+    /// the far side is kept.
+    pub fn set_elements(
+        &mut self,
+        component: Option<String>,
+        variables: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), ComponentError> {
+        for (name, element) in variables {
+            let variable = self
+                .descriptor
+                .variables
+                .iter_mut()
+                .find(|variable| variable.name == *name)
+                .ok_or_else(|| ComponentError::UnknownVariable(name.clone()))?;
+            variable.element.get_or_insert_with(|| element.clone());
+        }
+        if self.descriptor.element.is_none() {
+            self.descriptor.element = component;
+        }
+        Ok(())
+    }
+
     fn exchange(transport: &mut T, request: &Value) -> Result<Value, ComponentError> {
         let reply = transport.call(request).map_err(remote)?;
         match reply.get("error").and_then(Value::as_str) {

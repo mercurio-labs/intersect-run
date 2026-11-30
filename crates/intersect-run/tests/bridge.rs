@@ -49,6 +49,23 @@ fn a_bridge_forwards_each_call_as_one_request() -> Outcome {
         plant.describe().variable("level").map(|v| v.causality),
         Some(Causality::Output)
     );
+    // The host says which model elements the far side stands for.
+    plant.set_elements(
+        Some("Plant::tank".into()),
+        &[("level".to_owned(), "Plant::tank::level".to_owned())].into(),
+    )?;
+    assert_eq!(plant.describe().element.as_deref(), Some("Plant::tank"));
+    assert_eq!(
+        plant
+            .describe()
+            .variable("level")
+            .and_then(|v| v.element.as_deref()),
+        Some("Plant::tank::level")
+    );
+    assert!(matches!(
+        plant.set_elements(None, &[("depth".to_owned(), "x".to_owned())].into()),
+        Err(ComponentError::UnknownVariable(name)) if name == "depth"
+    ));
     plant.initialize(0)?;
     assert_eq!(plant.get(&["level"])?["level"], json!(1.5));
     assert_eq!(plant.deliver("Open")?, Delivery::Applied);

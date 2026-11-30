@@ -663,6 +663,7 @@ impl Binding {
                     });
                     plan.emitted.push(EmittedRule {
                         id,
+                        element: source.and_then(|variable| variable.element.clone()),
                         from: owner.id.clone(),
                         event: event.name.clone(),
                         then: match then {

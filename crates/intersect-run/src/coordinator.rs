@@ -120,6 +120,10 @@ pub struct EmittedRule {
     pub from: String,
     pub event: String,
     pub then: Reaction,
+    /// The model element the rule answers to, such as the attribute that set
+    /// a crossing's level. A recorded moment names it as its cause.
+    #[serde(default)]
+    pub element: Option<String>,
 }
 
 /// A value a parameter must hold for the plan to mean what it says, such as
@@ -433,10 +437,13 @@ impl Coordinator {
                         }
                         Reaction::Record { label } => {
                             let cause = Cause {
-                                element: self
-                                    .descriptor(from)?
-                                    .event(event, EventDirection::Out)
-                                    .and_then(|declared| declared.element.clone()),
+                                element: rule.element.clone().or_else(|| {
+                                    self.descriptor(from)
+                                        .ok()?
+                                        .event(event, EventDirection::Out)?
+                                        .element
+                                        .clone()
+                                }),
                                 rule: Some(rule.id.clone()),
                                 label: Some(event.clone()),
                             };
