@@ -5,7 +5,9 @@
 
 mod component;
 
-pub use component::{ChartComponent, ChartElements, ChartInput, ENGINE_ID, instantiate};
+pub use component::{
+    ChartComponent, ChartElements, ChartInput, ChartParameter, ENGINE_ID, instantiate,
+};
 
 use crate::{
     EventEffect, Input, Profile, RunError, Semantics, StepContext, Time, Trace, TraceMetadata,

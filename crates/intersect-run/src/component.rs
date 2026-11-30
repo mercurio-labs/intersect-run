@@ -46,6 +46,21 @@ pub enum ValueType {
     Enum(Vec<String>),
 }
 
+impl ValueType {
+    /// Whether a portable value fits this type. Integers are accepted as reals.
+    pub fn admits(&self, value: &Value) -> bool {
+        match self {
+            Self::Real => value.as_f64().is_some_and(f64::is_finite),
+            Self::Int => value.is_i64() || value.is_u64(),
+            Self::Bool => value.is_boolean(),
+            Self::String => value.is_string(),
+            Self::Enum(literals) => value
+                .as_str()
+                .is_some_and(|literal| literals.iter().any(|known| known == literal)),
+        }
+    }
+}
+
 /// A unit as data. `base` holds SI base-unit exponents by symbol, and a value
 /// in this unit times `factor` plus `offset` is the value in base units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
