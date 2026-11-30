@@ -8,7 +8,7 @@ use intersect_run::{
         ComponentRef, EntryKind, ObservationSignal, PlanRef, SignalRecorder, SignalTrace,
     },
     state_machine::{
-        self, Chart, ChartComponent, ChartInput, ChartSpec, ScenarioLimits, TimedEvent,
+        self, Chart, ChartComponent, ChartHooks, ChartInput, ChartSpec, ScenarioLimits, TimedEvent,
     },
 };
 use serde_json::{Value, json};
@@ -521,6 +521,151 @@ fn chart_parameters_are_fixed_readable_and_replaceable_per_instance() -> Outcome
             .instantiate(state_machine::ENGINE_ID, &input, &Values::new())
             .err(),
         Some(ComponentError::Descriptor(_))
+    ));
+    Ok(())
+}
+
+/// Stands in for a language's compiled expressions.
+struct PanelHooks;
+
+impl ChartHooks for PanelHooks {
+    fn guard(&self, name: &str, values: &Values) -> Result<bool, RunError> {
+        match name {
+            "underLimit" => Ok(values["startCount"].as_i64() < values["startLimit"].as_i64()),
+            other => Err(RunError::Semantics(format!("unknown guard {other}"))),
+        }
+    }
+
+    fn effect(&self, name: &str, values: &Values) -> Result<Values, RunError> {
+        let count = values["startCount"].as_i64().unwrap_or(0);
+        match name {
+            "recordStart" => Ok(Values::from([("startCount".into(), json!(count + 1))])),
+            "breakType" => Ok(Values::from([("startCount".into(), json!("many"))])),
+            "writeParameter" => Ok(Values::from([("startLimit".into(), json!(9))])),
+            other => Err(RunError::Semantics(format!("unknown effect {other}"))),
+        }
+    }
+}
+
+fn panel(effect: &str) -> Value {
+    json!({
+        "id": "controller",
+        "nanosPerTick": 1_000_000,
+        "chart": {
+            "initial": "Ready",
+            "states": [{"id": "Ready"}, {"id": "Running"}],
+            "transitions": [
+                {"id": "startPanel", "from": "Ready", "event": "Advance", "to": "Running"},
+                {"id": "stopPanel", "from": "Running", "event": "Reset", "to": "Ready"}
+            ]
+        },
+        "parameters": [{"name": "startLimit", "type": "int", "value": 2}],
+        "variables": [{"name": "startCount", "type": "int", "value": 0,
+                       "element": "Box::Controller::startCount"}],
+        "hooks": {"guards": {"startPanel": "underLimit"}, "effects": {"startPanel": effect}}
+    })
+}
+
+#[test]
+fn guards_and_effects_run_through_hooks_and_assign_declared_variables() -> Outcome {
+    let mut registry = Registry::new();
+    registry.register(state_machine::ENGINE_ID, |input, parameters| {
+        state_machine::instantiate_with(input, parameters, Box::new(PanelHooks))
+    })?;
+    let mut controller = registry.instantiate(
+        state_machine::ENGINE_ID,
+        &panel("recordStart"),
+        &Values::new(),
+    )?;
+    let count = controller
+        .describe()
+        .variable("startCount")
+        .ok_or("startCount is declared")?;
+    assert_eq!(count.causality, Causality::Local);
+    assert_eq!(
+        count.element.as_deref(),
+        Some("Box::Controller::startCount")
+    );
+    controller.initialize(0)?;
+    let read = |controller: &dyn Component| controller.get(&["state", "startCount"]);
+    for expected in [1, 2] {
+        assert_eq!(controller.deliver("Advance")?, Delivery::Applied);
+        assert_eq!(read(controller.as_ref())?["startCount"], json!(expected));
+        assert_eq!(controller.deliver("Reset")?, Delivery::Applied);
+        // A transition without an effect leaves variables alone.
+        assert_eq!(read(controller.as_ref())?["startCount"], json!(expected));
+    }
+    // The guard now fails, so the event is rejected and nothing changes.
+    assert!(matches!(
+        controller.deliver("Advance")?,
+        Delivery::Rejected(_)
+    ));
+    assert_eq!(
+        read(controller.as_ref())?,
+        Values::from([
+            ("state".into(), json!("Ready")),
+            ("startCount".into(), json!(2))
+        ])
+    );
+    assert_eq!(controller.explain(), None);
+    Ok(())
+}
+
+#[test]
+fn a_bad_effect_changes_neither_the_state_nor_the_variables() -> Outcome {
+    for (effect, refused_type) in [
+        ("breakType", true),
+        ("writeParameter", false),
+        ("missing", false),
+    ] {
+        let input = serde_json::from_value::<ChartInput>(panel(effect))?;
+        let mut controller = ChartComponent::new(input)?.with_hooks(Box::new(PanelHooks));
+        controller.initialize(0)?;
+        let failure = controller
+            .deliver("Advance")
+            .err()
+            .ok_or("the effect is refused")?;
+        assert_eq!(
+            matches!(failure, ComponentError::Type(_)),
+            refused_type,
+            "{failure}"
+        );
+        assert_eq!(
+            controller.get(&["state", "startCount", "startLimit"])?,
+            Values::from([
+                ("state".into(), json!("Ready")),
+                ("startCount".into(), json!(0)),
+                ("startLimit".into(), json!(2)),
+            ])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chart_that_names_hooks_does_not_run_without_them() -> Outcome {
+    let registry = registry()?;
+    assert!(matches!(
+        registry
+            .instantiate(
+                state_machine::ENGINE_ID,
+                &panel("recordStart"),
+                &Values::new()
+            )
+            .err(),
+        Some(ComponentError::Unsupported(_))
+    ));
+    let input = serde_json::from_value::<ChartInput>(panel("recordStart"))?;
+    let mut bare = ChartComponent::new(input)?;
+    assert!(matches!(
+        bare.initialize(0),
+        Err(ComponentError::Unsupported(_))
+    ));
+    let mut unknown = panel("recordStart");
+    unknown["hooks"]["effects"] = json!({"noSuchTransition": "recordStart"});
+    assert!(matches!(
+        ChartComponent::new(serde_json::from_value::<ChartInput>(unknown)?).err(),
+        Some(ComponentError::Input(_))
     ));
     Ok(())
 }
