@@ -35,6 +35,7 @@ fn stopwatch() -> Value {
         },
         "elements": {
             "transitions": {"pause": "Watch::Stopwatch::pause"},
+            "states": {"running": "Watch::Stopwatch::running", "paused": "Watch::Stopwatch::paused"},
             "events": {"Start": "Watch::Start"}
         }
     })
@@ -218,10 +219,13 @@ fn the_chart_descriptor_declares_locals_events_and_element_keys() -> Outcome {
         wire["variables"][0],
         json!({
             "name": "state", "causality": "local", "variability": "discrete",
-            "type": {"enum": ["idle", "running", "paused"]}, "element": "Watch::Stopwatch"
+            "type": {"enum": ["idle", "running", "paused"]}, "element": "Watch::Stopwatch",
+            "valueElements": {"running": "Watch::Stopwatch::running",
+                              "paused": "Watch::Stopwatch::paused"}
         })
     );
     assert_eq!(wire["variables"][1]["type"], "int");
+    assert_eq!(wire["variables"][1].get("valueElements"), None);
     assert_eq!(&serde_json::from_value::<Descriptor>(wire)?, descriptor);
     Ok(())
 }
@@ -666,6 +670,37 @@ fn a_chart_that_names_hooks_does_not_run_without_them() -> Outcome {
     assert!(matches!(
         ChartComponent::new(serde_json::from_value::<ChartInput>(unknown)?).err(),
         Some(ComponentError::Input(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_enumerated_signal_carries_the_element_each_value_stands_for() -> Outcome {
+    let mut watch =
+        registry()?.instantiate(state_machine::ENGINE_ID, &stopwatch(), &Values::new())?;
+    let trace = drive(watch.as_mut(), &[(10, "Start")])?;
+    let state = &trace.signals[0];
+    assert_eq!(
+        state.elements.get("running").map(String::as_str),
+        Some("Watch::Stopwatch::running")
+    );
+    assert_eq!(state.elements.get("idle"), None);
+    assert!(trace.signals[1].elements.is_empty());
+    let wire = serde_json::to_value(&trace)?;
+    assert_eq!(
+        wire["signals"][0]["elements"]["paused"],
+        "Watch::Stopwatch::paused"
+    );
+    assert_eq!(wire["signals"][1].get("elements"), None);
+
+    // A key for a value the variable cannot take, or on a plain variable, is refused.
+    let mut unknown = stopwatch();
+    unknown["elements"]["states"] = json!({"stopped": "Watch::Stopwatch::stopped"});
+    assert!(matches!(
+        registry()?
+            .instantiate(state_machine::ENGINE_ID, &unknown, &Values::new())
+            .err(),
+        Some(ComponentError::Descriptor(_))
     ));
     Ok(())
 }

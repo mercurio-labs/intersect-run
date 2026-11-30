@@ -45,6 +45,7 @@ impl Battery {
             unit,
             element: Some(format!("BatteryDemo::Station::battery::{name}")),
             start: None,
+            value_elements: Default::default(),
         };
         Self {
             descriptor: Descriptor {
