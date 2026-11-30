@@ -104,6 +104,10 @@ pub struct Variable {
     pub element: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Value>,
+    /// For an enumerated variable, the model element each literal stands for,
+    /// such as the state a state machine's `state` value names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub value_elements: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +202,21 @@ impl Descriptor {
                 if literals.is_empty() || unique.len() != literals.len() {
                     return invalid(format!("variable {} needs unique literals", variable.name));
                 }
+                if let Some(unknown) = variable
+                    .value_elements
+                    .keys()
+                    .find(|literal| !unique.contains(literal))
+                {
+                    return invalid(format!(
+                        "variable {} names an element for unknown value {unknown}",
+                        variable.name
+                    ));
+                }
+            } else if !variable.value_elements.is_empty() {
+                return invalid(format!(
+                    "variable {} is not enumerated and cannot name value elements",
+                    variable.name
+                ));
             }
         }
         let mut events = BTreeSet::new();

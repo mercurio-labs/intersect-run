@@ -50,6 +50,9 @@ pub struct Signal {
     pub unit: Option<Unit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element: Option<String>,
+    /// For an enumerated signal, the model element each value stands for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub elements: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +186,7 @@ impl SignalTrace {
                     signal.value_type.clone(),
                     signal.unit.clone(),
                     signal.element.clone(),
+                    BTreeMap::new(),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -261,6 +265,7 @@ impl SignalRecorder {
                 variable.value_type.clone(),
                 variable.unit.clone(),
                 variable.element.clone(),
+                variable.value_elements.clone(),
             )?;
         }
         self.trace.components.push(ComponentRef {
@@ -279,6 +284,7 @@ impl SignalRecorder {
         value_type: ValueType,
         unit: Option<Unit>,
         element: Option<String>,
+        elements: BTreeMap<String, String>,
     ) -> Result<u32, ComponentError> {
         let id = u32::try_from(self.trace.signals.len())
             .map_err(|_| ComponentError::Input("too many signals".into()))?;
@@ -298,6 +304,7 @@ impl SignalRecorder {
             value_type,
             unit,
             element,
+            elements,
         });
         Ok(id)
     }

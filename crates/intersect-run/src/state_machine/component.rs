@@ -32,6 +32,10 @@ pub struct ChartElements {
     /// Event name to element key.
     #[serde(default)]
     pub events: BTreeMap<String, String>,
+    /// State identifier to element key. The `state` variable carries these,
+    /// so a reader of its value knows which model element is active.
+    #[serde(default)]
+    pub states: BTreeMap<String, String>,
 }
 
 /// A named value fixed for the life of an instance, such as a threshold the
@@ -129,6 +133,7 @@ impl ChartComponent {
             unit: None,
             element: input.element.clone(),
             start: None,
+            value_elements: input.elements.states.clone(),
         }];
         if chart.clock_state.is_some() {
             variables.push(Variable {
@@ -139,6 +144,7 @@ impl ChartComponent {
                 unit: None,
                 element: None,
                 start: None,
+                value_elements: BTreeMap::new(),
             });
         }
         let mut parameters = Values::new();
@@ -158,6 +164,7 @@ impl ChartComponent {
                 unit: parameter.unit,
                 element: parameter.element,
                 start: Some(parameter.value),
+                value_elements: BTreeMap::new(),
             });
         }
         let mut locals = Values::new();
@@ -177,6 +184,7 @@ impl ChartComponent {
                 unit: variable.unit,
                 element: variable.element,
                 start: Some(variable.value),
+                value_elements: BTreeMap::new(),
             });
         }
         for id in input.hooks.guards.keys().chain(input.hooks.effects.keys()) {
