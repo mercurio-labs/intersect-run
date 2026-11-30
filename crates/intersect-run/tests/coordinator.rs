@@ -121,7 +121,7 @@ impl Component for Battery {
 }
 
 /// The engine input the KerML lowering produces for `BatteryDemo::PowerManager`.
-fn manager() -> Result<Box<dyn Component>, ComponentError> {
+pub(super) fn manager() -> Result<Box<dyn Component>, ComponentError> {
     let parameter = |name: &str, value: i64| {
         json!({"name": name, "type": "int", "value": value,
                "element": format!("BatteryDemo::PowerManager::{name}")})
@@ -152,7 +152,7 @@ fn manager() -> Result<Box<dyn Component>, ComponentError> {
 
 /// `BatteryPower.bind` as a plan: one clock, one threshold rule, one
 /// state-selected output.
-fn plan() -> Value {
+pub(super) fn plan() -> Value {
     json!({
         "name": "BatteryPower",
         "digest": "sha256:a5d101",
