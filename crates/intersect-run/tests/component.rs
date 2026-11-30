@@ -7,7 +7,9 @@ use intersect_run::{
     signal_trace::{
         ComponentRef, EntryKind, ObservationSignal, PlanRef, SignalRecorder, SignalTrace,
     },
-    state_machine::{self, Chart, ChartComponent, ChartInput, ChartSpec, TimedEvent},
+    state_machine::{
+        self, Chart, ChartComponent, ChartInput, ChartSpec, ScenarioLimits, TimedEvent,
+    },
 };
 use serde_json::{Value, json};
 use std::error::Error;
@@ -350,7 +352,13 @@ fn a_version_1_trace_is_read_through_a_supplied_signal_table() -> Outcome {
         at,
         event: event.into(),
     };
-    let scenario = chart.prepare_scenario(vec![event(10, "Start"), event(25, "Pause")])?;
+    let scenario = chart.prepare_scenario(
+        vec![event(10, "Start"), event(25, "Pause")],
+        ScenarioLimits {
+            events: 2,
+            last_tick: 25,
+        },
+    )?;
     let profile = Profile {
         name: "stopwatch".into(),
         language_profile: "stopwatch.v1".into(),

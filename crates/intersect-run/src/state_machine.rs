@@ -63,6 +63,14 @@ pub struct TimedEvent {
     pub event: String,
 }
 
+/// The most events a scenario may hold and the last tick one may occur at,
+/// in ticks of the caller's Run clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScenarioLimits {
+    pub events: usize,
+    pub last_tick: Time,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StateId(usize);
 
@@ -315,11 +323,21 @@ impl Chart {
             }
     }
 
-    pub fn prepare_scenario(&self, events: Vec<TimedEvent>) -> Result<Scenario, RunError> {
-        if events.len() > 1_000 || events.iter().any(|event| event.at > 86_400_000) {
+    /// Admit a scenario within the caller's limits. The engine has no clock
+    /// resolution of its own, so it cannot bound time for the caller.
+    pub fn prepare_scenario(
+        &self,
+        events: Vec<TimedEvent>,
+        limits: ScenarioLimits,
+    ) -> Result<Scenario, RunError> {
+        if events.len() > limits.events || events.iter().any(|event| event.at > limits.last_tick) {
             return Err(error("Chart scenario exceeds time or event limits"));
         }
-        let end = events.iter().map(|event| event.at).max().unwrap_or(0) + 1;
+        let last = events.iter().map(|event| event.at).max().unwrap_or(0);
+        let end = last.checked_add(1).ok_or(RunError::TimeOverflow {
+            now: last,
+            delay: 1,
+        })?;
         let inputs = events
             .into_iter()
             .map(|item| Input {

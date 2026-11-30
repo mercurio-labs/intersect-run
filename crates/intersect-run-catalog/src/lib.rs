@@ -1,7 +1,9 @@
 //! Versioned engine contracts shared by execution hosts.
 //!
-//! Engine contracts describe behavior. Each host registers the requests it
-//! accepts and validates its own model bindings.
+//! Engine contracts describe behavior that advances in time. Each host
+//! registers the requests it accepts and validates its own model bindings.
+//! Solving or checking a timeless equation is evaluation and belongs to the
+//! language, so it has no engine here.
 
 #![no_std]
 
@@ -13,8 +15,6 @@ pub enum Capability {
     NumericalIntegration,
     ThresholdTransitions,
     TimedTokenFlow,
-    ScalarRootFinding,
-    ScalarAffineSolving,
 }
 
 macro_rules! declare_engines {
@@ -54,12 +54,6 @@ declare_engines! {
         [StateTransitions, NumericalIntegration, ThresholdTransitions]
     ),
     TimedTokenFlow => ("intersect.timed-token-flow@1", [TimedTokenFlow]),
-    ScalarRoot => ("intersect.scalar-root@1", [ScalarRootFinding]),
-    ScalarAffine => ("intersect.scalar-affine@1", [ScalarAffineSolving]),
-    StateAffine => (
-        "intersect.state-affine@1",
-        [StateTransitions, ScalarAffineSolving]
-    ),
 }
 
 impl Engine {
@@ -144,7 +138,7 @@ mod tests {
 
     #[test]
     fn catalog_ids_are_exact_and_unique() {
-        assert_eq!(ENGINES.len(), 7);
+        assert_eq!(ENGINES.len(), 4);
         for &engine in ENGINES {
             assert!(is_versioned_id(engine.id()));
             assert_eq!(Engine::from_id(engine.id()), Some(engine));
@@ -156,10 +150,10 @@ mod tests {
 
     #[test]
     fn a_host_selects_only_the_contracts_it_installs() {
-        let installed = [Engine::ScalarAffine, Engine::CoupledOde];
+        let installed = [Engine::Ode, Engine::CoupledOde];
         assert_eq!(
-            Engine::select("intersect.scalar-affine@1", &installed),
-            Some(Engine::ScalarAffine)
+            Engine::select("intersect.ode@1", &installed),
+            Some(Engine::Ode)
         );
         assert_eq!(
             Engine::select("intersect.state-machine@1", &installed),
@@ -180,7 +174,7 @@ mod tests {
             &[Capability::NumericalIntegration]
         );
         assert!(Engine::CoupledOde.supports(Capability::ThresholdTransitions));
-        assert!(Engine::StateAffine.supports(Capability::ScalarAffineSolving));
+        assert!(!Engine::StateMachine.supports(Capability::NumericalIntegration));
     }
 
     #[test]
