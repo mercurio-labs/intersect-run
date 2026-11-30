@@ -86,15 +86,19 @@ pub fn instantiate(
     input: &Value,
     parameters: &Values,
 ) -> Result<Box<dyn Component>, ComponentError> {
-    if !parameters.is_empty() {
-        return Err(ComponentError::Input(
-            "fixed values take no instance parameters".into(),
-        ));
-    }
     let digest = crate::component::digest(input);
     let mut input: ConstantsInput = serde_json::from_value(input.clone())
         .map_err(|error| ComponentError::Input(error.to_string()))?;
     input.digest.get_or_insert(digest);
+    // A value given for this instance replaces the declared one.
+    for (name, value) in parameters {
+        let parameter = input
+            .parameters
+            .iter_mut()
+            .find(|parameter| parameter.name == *name)
+            .ok_or_else(|| ComponentError::UnknownVariable(name.clone()))?;
+        parameter.value = value.clone();
+    }
     Ok(Box::new(ConstantsComponent::new(input)?))
 }
 

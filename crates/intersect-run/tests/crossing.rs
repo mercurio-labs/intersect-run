@@ -1258,3 +1258,27 @@ fn a_crossing_on_a_component_that_cannot_find_it_is_read_on_the_clock() -> Outco
     assert_eq!(locked["events"][0]["insteadOfCrossing"], true);
     Ok(())
 }
+
+#[test]
+fn fixed_values_can_be_replaced_for_one_instance() -> Outcome {
+    let input = json!({"id": "criterion", "nanosPerTick": 1_000_000,
+        "parameters": [{"name": "minimumSeconds", "type": "int", "value": 300}]});
+    let given = [("minimumSeconds".to_owned(), json!(250))].into();
+    let criterion = constants::instantiate(&input, &given)?;
+    assert_eq!(
+        criterion
+            .describe()
+            .variable("minimumSeconds")
+            .and_then(|v| v.start.clone()),
+        Some(json!(250))
+    );
+    assert!(constants::instantiate(&input, &[("other".to_owned(), json!(1))].into()).is_err());
+    assert!(
+        constants::instantiate(
+            &input,
+            &[("minimumSeconds".to_owned(), json!("soon"))].into()
+        )
+        .is_err()
+    );
+    Ok(())
+}
