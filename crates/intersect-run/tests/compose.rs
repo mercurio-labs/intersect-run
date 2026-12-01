@@ -102,7 +102,10 @@ fn the_authored_battery_binding_parses_to_participants_a_clock_and_rules() -> Ou
         .collect::<Vec<_>>();
     assert_eq!(lines, [(6, 7), (9, 12)]);
     let Rule::Threshold {
-        below, event, to, ..
+        level: below,
+        event,
+        to,
+        ..
     } = &binding.rules[0].0
     else {
         return Err("the first rule is a threshold".into());

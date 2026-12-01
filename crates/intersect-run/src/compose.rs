@@ -27,6 +27,8 @@
 //!         send BatteryLow to manager
 //!     when battery.charge crosses below criterion.reservePercent %
 //!         record ReserveReached
+//!     when battery.charge crosses above manager.resumePercent %
+//!         send resume to manager
 //!     record battery.charge every 1 s
 //! ```
 //!
@@ -41,7 +43,8 @@ use crate::{
     Time,
     component::{Causality, ComponentError, Descriptor, Unit},
     coordinator::{
-        CaseValue, Connection, EmittedRule, Level, Plan, Port, Reaction, StateOutput, ThresholdRule,
+        CaseValue, Connection, EmittedRule, Level, Plan, Port, Reaction, Source, StateOutput,
+        ThresholdRule,
     },
 };
 use std::{collections::BTreeMap, fmt};
@@ -109,16 +112,21 @@ pub struct Quantity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
+    /// Read on the clock: the signal is found below the level, or above it
+    /// when `rising`.
     Threshold {
         signal: Port,
-        below: Quantity,
+        level: Quantity,
+        rising: bool,
         event: String,
         to: String,
     },
-    /// React at the moment a signal comes to be at or below a level.
+    /// React at the moment a signal comes to be at or below a level, or at
+    /// or above it when `rising`.
     Crossing {
         signal: Port,
-        below: Quantity,
+        level: Quantity,
+        rising: bool,
         then: Then,
     },
     StateOutput {
@@ -317,6 +325,19 @@ impl Parser {
         Ok((interval, self.word("a time unit")?))
     }
 
+    /// `below` or `above`: whether the level is met from above or from below.
+    fn side(&mut self) -> Result<bool, BindingError> {
+        if self.is_word("above") {
+            self.at += 1;
+            Ok(true)
+        } else if self.is_word("below") {
+            self.at += 1;
+            Ok(false)
+        } else {
+            fail(self.line(), "expected `below` or `above`")
+        }
+    }
+
     /// The model element a rule or requirement comes from: `for "Name"`.
     fn tag(&mut self) -> Result<Option<String>, BindingError> {
         if !(self.is_word("for")
@@ -475,8 +496,8 @@ impl Parser {
                     );
                 }
                 self.at += 1;
-                self.keyword("below")?;
-                let below = self.quantity()?;
+                let rising = self.side()?;
+                let level = self.quantity()?;
                 let then = if self.is_word("record") {
                     self.at += 1;
                     Then::Record(self.word("a name for the moment")?)
@@ -491,25 +512,34 @@ impl Parser {
                 };
                 Rule::Crossing {
                     signal,
-                    below,
+                    level,
+                    rising,
                     then,
                 }
             } else {
                 if !sampled {
                     return fail(
                         first,
-                        "`falls below` is read on a clock and belongs inside an `every` block",
+                        "`falls below` and `rises above` are read on a clock and belong inside an `every` block",
                     );
                 }
-                self.keyword("falls")?;
-                self.keyword("below")?;
-                let below = self.quantity()?;
+                let rising = if self.is_word("rises") {
+                    self.at += 1;
+                    self.keyword("above")?;
+                    true
+                } else {
+                    self.keyword("falls")?;
+                    self.keyword("below")?;
+                    false
+                };
+                let level = self.quantity()?;
                 self.keyword("send")?;
                 let event = self.word("an event")?;
                 self.keyword("to")?;
                 Rule::Threshold {
                     signal,
-                    below,
+                    level,
+                    rising,
                     event,
                     to: self.word("a participant")?,
                 }
@@ -812,6 +842,20 @@ impl Binding {
             outputs: Vec::new(),
             record: Vec::new(),
             components: BTreeMap::new(),
+            sources: self
+                .participants
+                .iter()
+                .map(|participant| {
+                    (
+                        participant.alias.clone(),
+                        Source {
+                            kind: participant.kind.clone(),
+                            target: participant.target.clone(),
+                            parameters: BTreeMap::new(),
+                        },
+                    )
+                })
+                .collect(),
         };
         let mut recorded = Vec::new();
         let mut implied = Vec::new();
@@ -823,7 +867,8 @@ impl Binding {
             match rule {
                 Rule::Threshold {
                     signal,
-                    below,
+                    level,
+                    rising,
                     event,
                     to,
                 } => {
@@ -831,8 +876,9 @@ impl Binding {
                     plan.events.push(ThresholdRule {
                         id,
                         signal: signal.clone(),
-                        below: below.port.clone(),
-                        scale: scale(below, signal, *first)?,
+                        level: level.port.clone(),
+                        rising: *rising,
+                        scale: scale(level, signal, *first)?,
                         then: Reaction::Send {
                             event: event.clone(),
                             to: to.clone(),
@@ -843,7 +889,8 @@ impl Binding {
                 }
                 Rule::Crossing {
                     signal,
-                    below,
+                    level: below,
+                    rising,
                     then,
                 } => {
                     implied.push(signal.clone());
@@ -859,17 +906,19 @@ impl Binding {
                     let Some((event, crossing)) = owner.events.iter().find_map(|event| {
                         let crossing = event.crossing.as_ref()?;
                         (crossing.signal == signal.variable
+                            && crossing.rising == *rising
                             && !taken.contains(&(owner.id.clone(), event.name.clone())))
                         .then_some((event, crossing))
                     }) else {
                         // The component cannot find the moment itself, so the
                         // rule is read on the clock instead: it acts at the
                         // first communication point at which the signal is
-                        // below the level. The plan says so.
+                        // past the level. The plan says so.
                         plan.events.push(ThresholdRule {
                             id,
                             signal: signal.clone(),
-                            below: below.port.clone(),
+                            level: below.port.clone(),
+                            rising: *rising,
                             scale: scale(below, signal, *first)?,
                             then: reaction(then),
                             element,
@@ -898,7 +947,7 @@ impl Binding {
                     plan.levels.push(Level {
                         parameter: Port {
                             component: owner.id.clone(),
-                            variable: crossing.below.clone(),
+                            variable: crossing.level.clone(),
                         },
                         value: level * scale(below, signal, *first)?,
                     });
@@ -1027,12 +1076,18 @@ impl fmt::Display for Binding {
             for (rule, tag) in &sampled {
                 if let Rule::Threshold {
                     signal,
-                    below,
+                    level,
+                    rising,
                     event,
                     to,
                 } = rule
                 {
-                    writeln!(f, "        when {signal} falls below {below}")?;
+                    let side = if *rising {
+                        "rises above"
+                    } else {
+                        "falls below"
+                    };
+                    writeln!(f, "        when {signal} {side} {level}")?;
                     writeln!(f, "            send {event} to {to}{tag}")?;
                 }
             }
@@ -1055,10 +1110,12 @@ impl fmt::Display for Binding {
                 Rule::Threshold { .. } => {}
                 Rule::Crossing {
                     signal,
-                    below,
+                    level,
+                    rising,
                     then,
                 } => {
-                    writeln!(f, "    when {signal} crosses below {below}")?;
+                    let side = if *rising { "above" } else { "below" };
+                    writeln!(f, "    when {signal} crosses {side} {level}")?;
                     match then {
                         Then::Send { event, to } => {
                             writeln!(f, "        send {event} to {to}{tag}")?

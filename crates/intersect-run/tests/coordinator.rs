@@ -348,3 +348,57 @@ fn a_plan_is_checked_against_the_descriptors_before_anything_runs() -> Outcome {
     );
     Ok(())
 }
+
+#[test]
+fn a_machine_with_states_inside_a_state_names_the_innermost_as_its_state() -> Outcome {
+    let mut machine = intersect_run::state_machine::instantiate(
+        &json!({
+            "id": "heater",
+            "nanosPerTick": 1_000_000,
+            "chart": {
+                "initial": "Off",
+                "states": [
+                    {"id": "Off"},
+                    {"id": "On", "initial": "Warm"},
+                    {"id": "Warm", "parent": "On"},
+                    {"id": "Hot", "parent": "On"}
+                ],
+                "transitions": [
+                    {"id": "on", "from": "Off", "event": "Go", "to": "On"},
+                    {"id": "heat", "from": "Warm", "event": "Next", "to": "Hot"},
+                    {"id": "cool", "from": "Hot", "event": "Stop", "to": "Warm"},
+                    {"id": "off", "from": "On", "event": "Stop", "to": "Off"}
+                ],
+                "immediate": true
+            },
+            "elements": {"states": {"Off": "k:off", "On": "k:on", "Hot": "k:hot"}}
+        }),
+        &Default::default(),
+    )?;
+    // `state` is never `On`, so `On` is not one of its values.
+    let state = machine
+        .describe()
+        .variable("state")
+        .ok_or("state is declared")?
+        .clone();
+    assert_eq!(
+        serde_json::to_value(&state.value_type)?,
+        json!({"enum": ["Off", "Warm", "Hot"]})
+    );
+    assert_eq!(
+        state.value_elements.keys().collect::<Vec<_>>(),
+        ["Hot", "Off"]
+    );
+    machine.initialize(0)?;
+    let mut seen = Vec::new();
+    for event in ["Go", "Next", "Stop", "Stop"] {
+        machine.deliver(event)?;
+        seen.push(machine.get(&["state"])?["state"].clone());
+    }
+    // In `Hot`, `Stop` is taken by `cool` before `off` is considered.
+    assert_eq!(
+        seen,
+        [json!("Warm"), json!("Hot"), json!("Warm"), json!("Off")]
+    );
+    Ok(())
+}

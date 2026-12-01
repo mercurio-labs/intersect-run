@@ -96,7 +96,8 @@ impl ReserveBattery {
             element: None,
             crossing: Some(Crossing {
                 signal: "charge".into(),
-                below: below.into(),
+                level: below.into(),
+                rising: false,
             }),
         };
         Self {
@@ -735,7 +736,24 @@ fn the_shared_host_runs_a_binding_and_gives_a_bridged_component_its_levels() -> 
         &units(),
         1_000_000,
         340_000,
+        &intersect_run::study::Case {
+            name: "only".into(),
+            overrides: vec![("manager.thresholdPercent".to_owned().try_into()?, 20.0)],
+            line: 0,
+        },
     )?;
+    // The trace says what each component was built from and given.
+    let plan = binding_host::locked_plan(&trace)?;
+    assert_eq!(plan.sources["battery"].kind, "fmu");
+    assert_eq!(
+        plan.sources["battery"].target,
+        "catalog:EventStation.ReserveBattery"
+    );
+    assert_eq!(
+        plan.sources["manager"].parameters,
+        Values::from([("thresholdPercent".to_owned(), json!(20))])
+    );
+    assert!(plan.sources["load"].parameters.is_empty());
     assert_eq!(
         *given.borrow(),
         json!({"threshold": 0.2, "reserveThreshold": 0.1})
@@ -1279,6 +1297,260 @@ fn fixed_values_can_be_replaced_for_one_instance() -> Outcome {
             &[("minimumSeconds".to_owned(), json!("soon"))].into()
         )
         .is_err()
+    );
+    Ok(())
+}
+
+/// A tank that fills at a fixed rate and stops its step where its level comes
+/// to be at or above `full`.
+struct Tank {
+    descriptor: Descriptor,
+    level: f64,
+    full: f64,
+    reported: bool,
+    now: Time,
+}
+
+impl Tank {
+    fn new(reports: bool) -> Self {
+        Self {
+            descriptor: Descriptor {
+                id: "tank".into(),
+                kind: "example.tank@1".into(),
+                element: None,
+                digest: None,
+                time: TimeSpec {
+                    nanos_per_tick: 1_000_000,
+                    early_return: reports,
+                },
+                capabilities: vec![],
+                variables: vec![
+                    real("level", Causality::Output, "1"),
+                    real("full", Causality::Parameter, "1"),
+                ],
+                events: if reports {
+                    vec![EventDecl {
+                        name: "filled".into(),
+                        direction: EventDirection::Out,
+                        element: None,
+                        crossing: Some(Crossing {
+                            signal: "level".into(),
+                            level: "full".into(),
+                            rising: true,
+                        }),
+                    }]
+                } else {
+                    vec![]
+                },
+            },
+            level: 0.0,
+            full: f64::NAN,
+            reported: false,
+            now: 0,
+        }
+    }
+}
+
+impl Component for Tank {
+    fn describe(&self) -> &Descriptor {
+        &self.descriptor
+    }
+    fn initialize(&mut self, _: Time) -> Result<(), ComponentError> {
+        Ok(())
+    }
+    fn set(&mut self, _: &Values) -> Result<(), ComponentError> {
+        Ok(())
+    }
+    fn get(&self, names: &[&str]) -> Result<Values, ComponentError> {
+        names
+            .iter()
+            .map(|name| match *name {
+                "level" => Ok(((*name).into(), json!(self.level))),
+                "full" => Ok(((*name).into(), json!(self.full))),
+                other => Err(ComponentError::UnknownVariable(other.into())),
+            })
+            .collect()
+    }
+    fn deliver(&mut self, _: &str) -> Result<Delivery, ComponentError> {
+        Ok(Delivery::Rejected("a tank accepts no events".into()))
+    }
+    fn step(&mut self, until: Time) -> Result<StepResult, ComponentError> {
+        // One tenth each second.
+        let rate = 0.1 / 1000.0;
+        let reports = self.descriptor.time.early_return && !self.reported;
+        let stop = Some(self.now + ((self.full - self.level) / rate).round() as Time)
+            .filter(|tick| reports && *tick <= until);
+        let reached = stop.unwrap_or(until);
+        self.level += rate * (reached - self.now) as f64;
+        self.now = reached;
+        let mut events = Vec::new();
+        if reports && self.level >= self.full - 1e-12 {
+            self.reported = true;
+            events.push("filled".to_owned());
+        }
+        Ok(StepResult {
+            reached,
+            events,
+            reason: if reached < until {
+                StepReason::EarlyReturn
+            } else {
+                StepReason::Reached
+            },
+        })
+    }
+    fn terminate(&mut self) -> Result<(), ComponentError> {
+        Ok(())
+    }
+}
+
+const FILL: &str = "binding Fill {
+    tank is test \"Tank\"
+    manager is sysml \"BatteryDemo::PowerManager\"
+
+    every 1 s {
+        when tank.level rises above manager.thresholdPercent %
+            send BatteryLow to manager
+    }
+
+    when tank.level crosses above manager.normalWatts %
+        record Filled
+
+    record tank.level
+}
+";
+
+fn fill(reports: bool) -> Result<SignalTrace, Box<dyn Error>> {
+    let binding = Binding::parse(FILL)?;
+    let (mut tank, manager) = (Tank::new(reports), manager()?);
+    let plan = binding.plan(
+        &[tank.describe(), manager.describe()],
+        &units(),
+        1_000_000,
+        10_000,
+    )?;
+    assert!(plan.events[0].rising);
+    if reports {
+        assert_eq!(plan.levels[0].parameter.to_string(), "tank.full");
+        tank.full = plan.levels[0].value;
+    } else {
+        // A tank that finds nothing itself is read on the clock, still rising.
+        assert!(plan.events[1].rising && plan.events[1].instead_of_crossing);
+    }
+    Ok(Coordinator::new(plan, vec![Box::new(tank), manager])?.run()?)
+}
+
+#[test]
+fn a_rule_may_act_where_a_signal_rises_to_a_level() -> Outcome {
+    assert_eq!(Binding::parse(FILL)?.to_string(), FILL);
+    // 20% is passed between 2 s and 3 s, and seen above it at the 3 s sample.
+    // 40% is reached at 4 s, where the tank stops and says so.
+    let trace = fill(true)?;
+    assert_eq!(
+        moment(&trace, EntryKind::EventDelivered, "BatteryLow"),
+        Some(3_000)
+    );
+    assert_eq!(
+        moment(&trace, EntryKind::EventEmitted, "Filled"),
+        Some(4_000)
+    );
+    // Read on the clock, the same level is first seen above at 5 s.
+    let sampled = fill(false)?;
+    assert_eq!(
+        moment(&sampled, EntryKind::EventEmitted, "Filled"),
+        Some(5_000)
+    );
+    // A component that reports only falling crossings is not asked for a rising one.
+    let rising = RESERVE.replace(
+        "crosses below criterion.reservePercent",
+        "crosses above criterion.reservePercent",
+    );
+    let (battery, load, manager, criterion) = (
+        ReserveBattery::new(0.2, 0.1),
+        Load::new(),
+        manager()?,
+        criterion()?,
+    );
+    let plan = Binding::parse(&rising)?.plan(
+        &[
+            battery.describe(),
+            load.describe(),
+            manager.describe(),
+            criterion.describe(),
+        ],
+        &units(),
+        1_000_000,
+        340_000,
+    )?;
+    assert_eq!((plan.emitted.len(), plan.events.len()), (1, 1));
+    assert!(plan.events[0].rising && plan.events[0].instead_of_crossing);
+    let written = serde_json::to_value(&plan)?;
+    assert_eq!(written["events"][0]["level"], "criterion.reservePercent");
+    assert_eq!(written["events"][0]["rising"], true);
+    Ok(())
+}
+
+#[test]
+fn earlier_names_for_a_level_are_still_read() -> Outcome {
+    let crossing: Crossing = serde_json::from_value(json!({"signal": "charge", "below": "low"}))?;
+    assert_eq!((crossing.level.as_str(), crossing.rising), ("low", false));
+    assert_eq!(
+        serde_json::to_value(&crossing)?,
+        json!({"signal": "charge", "level": "low"})
+    );
+    let rule: intersect_run::coordinator::ThresholdRule = serde_json::from_value(json!({
+        "id": "r", "signal": "a.x", "below": "b.y",
+        "then": {"record": {"label": "Low"}}
+    }))?;
+    assert_eq!(
+        (rule.level.to_string().as_str(), rule.rising),
+        ("b.y", false)
+    );
+    let catalog: intersect_run::binding_host::Catalog = serde_json::from_value(json!({
+        "components": {"Tank": {"file": "Tank.fmu", "crossings": [
+            {"signal": "level", "below": "empty", "indicator": "isEmpty"},
+            {"signal": "level", "level": "full", "rising": true, "indicator": "isFull"}
+        ]}}
+    }))?;
+    assert_eq!(
+        catalog.fmu("catalog:Tank")?.bridge_arguments(),
+        [
+            "--crossing",
+            "level:empty:isEmpty",
+            "--crossing",
+            "level:full:isFull:rising"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn two_traces_are_compared_entry_by_entry() -> Outcome {
+    let first = study(RESERVE, true)?;
+    let again = study(RESERVE, true)?;
+    assert_eq!(first.difference(&again, 0.0), None);
+    let mut nudged = first.clone();
+    let entry = nudged
+        .entries
+        .iter_mut()
+        .find(|entry| entry.time == 100_000 && !entry.values.is_empty())
+        .ok_or("a sample at 100 s")?;
+    let (id, value) = entry
+        .values
+        .iter()
+        .find_map(|(id, value)| Some((*id, value.as_f64()?)))
+        .ok_or("a number")?;
+    entry.values.insert(id, json!(value * (1.0 + 1e-9)));
+    let said = first.difference(&nudged, 0.0).ok_or("a difference")?;
+    assert!(
+        said.contains("at 100 s") && said.contains("battery.charge"),
+        "{said}"
+    );
+    assert_eq!(first.difference(&nudged, 1e-6), None);
+    nudged.entries.pop();
+    assert!(
+        first
+            .difference(&nudged, 1e-6)
+            .is_some_and(|said| said.contains("entries became"))
     );
     Ok(())
 }

@@ -165,6 +165,98 @@ impl SignalTrace {
         elements
     }
 
+    /// The first way `other` differs from this trace, in words, or nothing
+    /// when they record the same run. Numbers may differ by `tolerance`,
+    /// relative to the larger of the two and to one; zero asks for the same
+    /// numbers exactly.
+    pub fn difference(&self, other: &Self, tolerance: f64) -> Option<String> {
+        if self.clock != other.clock {
+            return Some("the clocks differ".into());
+        }
+        if self.components != other.components {
+            let changed = self
+                .components
+                .iter()
+                .find(|component| !other.components.contains(component))
+                .or_else(|| {
+                    other
+                        .components
+                        .iter()
+                        .find(|component| !self.components.contains(component))
+                });
+            return Some(format!(
+                "component {} differs",
+                changed.map_or("order", |component| component.id.as_str())
+            ));
+        }
+        if self.signals != other.signals {
+            return Some("the recorded signals differ".into());
+        }
+        let name = |id: &u32| {
+            self.signals
+                .iter()
+                .find(|signal| signal.id == *id)
+                .map_or_else(
+                    || id.to_string(),
+                    |s| format!("{}.{}", s.component, s.variable),
+                )
+        };
+        let seconds = |time: Time| time as f64 * self.clock.nanos_per_tick as f64 / 1e9;
+        let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() <= tolerance * a.abs().max(b.abs()).max(1.0),
+            _ => a == b,
+        };
+        for (mine, theirs) in self.entries.iter().zip(&other.entries) {
+            let at = format!("entry {} at {} s", mine.seq, seconds(mine.time));
+            if (
+                mine.time,
+                mine.kind,
+                &mine.component,
+                &mine.label,
+                &mine.cause,
+            ) != (
+                theirs.time,
+                theirs.kind,
+                &theirs.component,
+                &theirs.label,
+                &theirs.cause,
+            ) {
+                return Some(format!(
+                    "{at}: {:?} {} became {:?} {} at {} s",
+                    mine.kind,
+                    mine.label,
+                    theirs.kind,
+                    theirs.label,
+                    seconds(theirs.time)
+                ));
+            }
+            for id in mine.values.keys().chain(theirs.values.keys()) {
+                match (mine.values.get(id), theirs.values.get(id)) {
+                    (Some(a), Some(b)) if same(a, b) => {}
+                    (a, b) => {
+                        let shown = |value: Option<&Value>| {
+                            value.map_or("unchanged".to_owned(), Value::to_string)
+                        };
+                        return Some(format!(
+                            "{at}: {} was {} and is now {}",
+                            name(id),
+                            shown(a),
+                            shown(b)
+                        ));
+                    }
+                }
+            }
+        }
+        if self.entries.len() != other.entries.len() {
+            return Some(format!(
+                "{} entries became {}",
+                self.entries.len(),
+                other.entries.len()
+            ));
+        }
+        None
+    }
+
     /// Read a version 1 trace as one component. The language supplies the
     /// signal table once; observation parts it does not name are dropped.
     pub fn from_v1(

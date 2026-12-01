@@ -12,19 +12,25 @@ use crate::{
     bridge::{BridgeComponent, Transport},
     component::{Component, ComponentError, Descriptor, Unit, Values},
     compose::Binding,
-    coordinator::Coordinator,
+    coordinator::{Coordinator, Plan},
     signal_trace::SignalTrace,
+    study::Case,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// `indicator` is the Boolean output a component raises once `signal` is at or
-/// below the level held by the parameter `below`.
+/// below the level held by the parameter `level`, or at or above it when
+/// `rising`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogCrossing {
     pub signal: String,
-    pub below: String,
+    /// Earlier catalogs called this `below`.
+    #[serde(alias = "below")]
+    pub level: String,
+    #[serde(default)]
+    pub rising: bool,
     pub indicator: String,
 }
 
@@ -62,8 +68,11 @@ impl CatalogFmu {
                 [
                     "--crossing".to_owned(),
                     format!(
-                        "{}:{}:{}",
-                        crossing.signal, crossing.below, crossing.indicator
+                        "{}:{}:{}{}",
+                        crossing.signal,
+                        crossing.level,
+                        crossing.indicator,
+                        if crossing.rising { ":rising" } else { "" }
                     ),
                 ]
             })
@@ -172,20 +181,46 @@ pub fn descriptors<T: Transport>(
 
 /// Resolve the binding against its components and run it to `end` ticks.
 /// `units` is every unit label the binding, a catalog or a descriptor uses.
+/// `case` is the variant the participants were built for; the plan records
+/// its values, so the trace says what each component was given.
 pub fn run<T: Transport + 'static>(
     binding: &Binding,
     participants: Vec<Resolved<T>>,
     units: &BTreeMap<String, Unit>,
     nanos_per_tick: u64,
     end: Time,
+    case: &Case,
 ) -> Result<SignalTrace, ComponentError> {
     let descriptors = descriptors(&participants, units)?;
-    let plan = binding.plan(
+    let mut plan = binding.plan(
         &descriptors.iter().collect::<Vec<_>>(),
         units,
         nanos_per_tick,
         end,
     )?;
+    for (alias, source) in &mut plan.sources {
+        source.parameters = case.parameters(alias);
+    }
+    run_plan(plan, participants)
+}
+
+/// The plan a trace was run from, as the trace recorded it. Run with the same
+/// components it gives the same trace; against any other it is refused.
+pub fn locked_plan(trace: &SignalTrace) -> Result<Plan, ComponentError> {
+    let locked = trace
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.locked.clone())
+        .ok_or_else(|| problem("the trace does not carry the plan it was run from".into()))?;
+    serde_json::from_value(locked)
+        .map_err(|error| problem(format!("the trace's plan cannot be read: {error}")))
+}
+
+/// Run a plan with the components a host built for it.
+pub fn run_plan<T: Transport + 'static>(
+    plan: Plan,
+    participants: Vec<Resolved<T>>,
+) -> Result<SignalTrace, ComponentError> {
     // A crossing's level is fixed before the run, so it is given to the
     // component that watches for it now, before the coordinator initializes it.
     let mut ready: Vec<Box<dyn Component>> = Vec::new();

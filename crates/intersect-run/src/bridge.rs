@@ -246,7 +246,7 @@ mod process {
 
     /// The command that runs one FMI 2.0 or 3.0 Co-Simulation FMU as a bridged
     /// component. `python` must have FMPy installed. Add
-    /// `--crossing signal:parameter:indicator` for each crossing the FMU is to
+    /// `--crossing signal:parameter:indicator[:rising]` for each crossing the FMU is to
     /// report.
     pub fn fmpy_command(python: &Path, fmu: &Path, instance: &str, nanos_per_tick: u64) -> Command {
         let mut command = Command::new(python);
