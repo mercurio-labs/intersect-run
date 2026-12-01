@@ -142,13 +142,17 @@ pub struct EventDecl {
 }
 
 /// What an emitted event means: `signal` came to be at or below the level held
-/// by the parameter `below`. The component finds the time itself and returns
-/// from its step there.
+/// by the parameter `level`, or at or above it when `rising`. The component
+/// finds the time itself and returns from its step there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Crossing {
     pub signal: String,
-    pub below: String,
+    /// Earlier descriptors called this `below`.
+    #[serde(alias = "below")]
+    pub level: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rising: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +256,7 @@ impl Descriptor {
             }
             if let Some(crossing) = &event.crossing {
                 let parameter = self
-                    .variable(&crossing.below)
+                    .variable(&crossing.level)
                     .is_some_and(|level| level.causality == Causality::Parameter);
                 if event.direction != EventDirection::Out
                     || !self.time.early_return

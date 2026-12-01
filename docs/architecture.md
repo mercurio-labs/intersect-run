@@ -31,7 +31,8 @@ propagates, records and advances, and it returns a version 2 trace. A plan is
 checked against the components' descriptors before anything runs.
 
 A component may declare that an event it emits reports a crossing: a signal
-coming to be at or below the level held by one of its parameters. Such a
+coming to be at or below the level held by one of its parameters, or at or
+above it when the crossing is `rising`. Such a
 component finds the moment itself and returns from its step there. The
 coordinator steps it before the others, advances them to the same tick, reacts
 to the event (by delivering an event to another component or by noting the
@@ -49,14 +50,21 @@ A trace carries its plan as it ran: the clock, every rule and level, and the
 digest of each component. A state machine and a set of constants are named by
 the content of their engine input, an FMU by its file. `Coordinator::new`
 accepts that plan again and refuses a component whose digest differs, so a run
-can be repeated from its trace and the components it names.
+can be repeated from its trace and the components it names. A plan that came
+from a binding also records each component's `sources` entry: the kind and
+target the binding named and the values that one instance was given. Both are
+opaque here; a host that knows the kind builds the component again from them.
+`binding_host::locked_plan` reads the plan back, `run_plan` runs it, and
+`SignalTrace::difference` says where two traces first part, exactly or within
+a tolerance.
 
 `intersect_run::bridge` is a component that lives outside the process. It forwards
 each contract call as one JSON request over a `Transport`. `ProcessTransport`
 talks to a child process over its standard streams, one JSON line each way, and
 is not built for WebAssembly. `crates/intersect-run/bridges/fmpy_bridge.py` is
 such a process: it runs one FMI 2.0 or 3.0 Co-Simulation FMU through FMPy. Given
-the signal, level parameter and Boolean output of a crossing, it runs an FMI 3.0
+the signal, level parameter and Boolean output of a crossing, and `:rising` for
+one met from below, it runs an FMI 3.0
 FMU with event mode and early return and reports the output as an emitted event.
 
 `intersect_run::constants` is a component that only holds fixed values, such as
@@ -69,7 +77,8 @@ text. `Binding::plan` resolves it against the participants' descriptors and a
 table of units into a coordinator plan; each rule's identifier is its source
 lines. The module knows no unit of its own. The host resolves participants to
 components. A rule that acts at a crossing stands outside the clock block and
-is matched to a crossing the signal's component declares; its level must be a
+is matched to a crossing of the same direction that the signal's component
+declares (`crosses below` or `crosses above`); its level must be a
 parameter with a value, since it is fixed before the run. `record … every` may
 set the clock in place of an `every` block.
 
@@ -83,7 +92,8 @@ or a coordinator. Each rule, like each participant, may end with
 
 A crossing rule on a component that declares no crossing for that signal is
 read on the clock instead: it acts at the first communication point at which
-the signal is below the level. The plan marks such a rule `insteadOfCrossing`.
+the signal is past the level. The plan marks such a rule `insteadOfCrossing`.
+Inside the clock block the sampled forms are `falls below` and `rises above`.
 
 `intersect_run::study` is what a binding measures and requires of a run:
 `run until`, `measure` (the time of a moment, a signal at the end or at a time,

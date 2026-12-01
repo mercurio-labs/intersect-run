@@ -74,16 +74,20 @@ fn one() -> f64 {
     1.0
 }
 
-/// Send an event when a signal first falls below a level. The rule fires on
-/// entry into the region below the level, including at the first sample, and
-/// re-arms when the signal is at or above it again.
+/// React when a signal first falls below a level, or rises above it when
+/// `rising`. The rule fires on entry into the region past the level, including
+/// at the first sample, and re-arms when the signal is back on the other side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThresholdRule {
     pub id: String,
     pub signal: Port,
     /// The variable holding the level. Its value is multiplied by `scale`.
-    pub below: Port,
+    /// Earlier plans called this `below`.
+    #[serde(alias = "below")]
+    pub level: Port,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rising: bool,
     #[serde(default = "one")]
     pub scale: f64,
     pub then: Reaction,
@@ -158,6 +162,18 @@ pub struct Level {
     pub value: f64,
 }
 
+/// What a component was built from, as the binding named it. Kind and target
+/// are opaque here; a host that knows the kind can build the component again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: String,
+    pub target: String,
+    /// The values given to this one instance in place of those it declares.
+    #[serde(default, skip_serializing_if = "Values::is_empty")]
+    pub parameters: Values,
+}
+
 /// A compiled composition: who runs together, on what clock, and how values
 /// and events move between them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +205,10 @@ pub struct Plan {
     /// from a trace carries these, and is refused against anything else.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, String>,
+    /// What each component was built from, by component, when the plan came
+    /// from a binding. With these a trace says enough to be run again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, Source>,
 }
 
 struct Member {
@@ -333,7 +353,7 @@ impl Coordinator {
                 return Err(invalid(format!("two rules are named {}", rule.id)));
             }
             self.variable(&rule.signal)?;
-            self.variable(&rule.below)?;
+            self.variable(&rule.level)?;
             if let Reaction::Send { event, to } = &rule.then
                 && self
                     .descriptor(to)?
@@ -471,9 +491,14 @@ impl Coordinator {
             // Sampled rules are read at communication points only.
             let mut fired = Vec::new();
             for rule in plan.events.iter().filter(|_| on_grid) {
-                let level = number(&rule.below, &self.get(&rule.below)?)? * rule.scale;
-                let below = number(&rule.signal, &self.get(&rule.signal)?)? < level;
-                if below && !armed.get(&rule.id).copied().unwrap_or(false) {
+                let level = number(&rule.level, &self.get(&rule.level)?)? * rule.scale;
+                let signal = number(&rule.signal, &self.get(&rule.signal)?)?;
+                let past = if rule.rising {
+                    signal > level
+                } else {
+                    signal < level
+                };
+                if past && !armed.get(&rule.id).copied().unwrap_or(false) {
                     match &rule.then {
                         Reaction::Send { event, to } => {
                             fired.push((rule.id.as_str(), event.as_str(), to.as_str()));
@@ -495,7 +520,7 @@ impl Coordinator {
                         }
                     }
                 }
-                armed.insert(rule.id.clone(), below);
+                armed.insert(rule.id.clone(), past);
             }
             let reacted = !emitted.is_empty();
             for (from, event) in &emitted {

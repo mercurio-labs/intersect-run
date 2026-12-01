@@ -5,10 +5,11 @@ per line on standard output. Requires FMPy and an FMU with a binary for this
 platform.
 
     python fmpy_bridge.py Battery.fmu --id battery [--nanos-per-tick 1000000]
-        [--crossing charge:threshold:low ...]
+        [--crossing charge:threshold:low ...] [--crossing charge:full:charged:rising ...]
 
 A crossing names a signal, the parameter holding its level, and the Boolean
-output the FMU raises once the signal is at or below that level. It needs an
+output the FMU raises once the signal is at or below that level, or at or
+above it when `:rising` follows. It needs an
 FMI 3.0 FMU with event mode: the FMU stops its step at the crossing and the
 bridge reports the output's name as an emitted event.
 """
@@ -34,9 +35,13 @@ class Fmu:
         self.version = self.description.fmiVersion.split(".")[0]
         if self.version not in ("2", "3") or self.description.coSimulation is None:
             raise ValueError("expected an FMI 2.0 or 3.0 Co-Simulation FMU")
-        self.crossings = [dict(zip(("signal", "below", "indicator"), text.split(":"))) for text in crossings]
-        if any(len(crossing) != 3 for crossing in self.crossings):
-            raise ValueError("a crossing is written signal:parameter:indicator")
+        self.crossings = []
+        for text in crossings:
+            parts = text.split(":")
+            if len(parts) not in (3, 4) or parts[3:] not in ([], ["rising"]):
+                raise ValueError("a crossing is written signal:parameter:indicator, with :rising for one met from below")
+            self.crossings.append({"signal": parts[0], "level": parts[1], "indicator": parts[2],
+                                   "rising": len(parts) == 4})
         if self.crossings and not (self.version == "3" and self.description.coSimulation.hasEventMode):
             raise ValueError("a crossing needs an FMI 3.0 FMU with event mode")
         units = {unit.name: unit for unit in self.description.unitDefinitions}
@@ -70,7 +75,7 @@ class Fmu:
                 entry["unit"] = unit
             declared.append(entry)
         for crossing in self.crossings:
-            for role, causality, kind in (("signal", "output", "real"), ("below", "parameter", "real"),
+            for role, causality, kind in (("signal", "output", "real"), ("level", "parameter", "real"),
                                           ("indicator", "output", "bool")):
                 found = self.variables.get(crossing[role])
                 if found is None or found.causality != causality or TYPES[found.type] != kind:
@@ -92,7 +97,8 @@ class Fmu:
             "variables": declared,
             "events": [
                 {"name": crossing["indicator"], "direction": "out",
-                 "crossing": {"signal": crossing["signal"], "below": crossing["below"]}}
+                 "crossing": {"signal": crossing["signal"], "level": crossing["level"],
+                              **({"rising": True} if crossing["rising"] else {})}}
                 for crossing in self.crossings
             ],
         }
@@ -248,7 +254,7 @@ def main():
     parser.add_argument("fmu")
     parser.add_argument("--id", required=True)
     parser.add_argument("--nanos-per-tick", type=int, default=1_000_000)
-    parser.add_argument("--crossing", action="append", default=[], metavar="SIGNAL:PARAMETER:INDICATOR")
+    parser.add_argument("--crossing", action="append", default=[], metavar="SIGNAL:PARAMETER:INDICATOR[:rising]")
     arguments = parser.parse_args()
     try:
         fmu = Fmu(arguments.fmu, arguments.id, arguments.nanos_per_tick, arguments.crossing)
