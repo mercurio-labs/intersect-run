@@ -127,15 +127,25 @@ pub struct ChartComponent {
 impl ChartComponent {
     pub fn new(input: ChartInput) -> Result<Self, ComponentError> {
         let chart = Chart::new(input.chart)?;
+        // `state` is the innermost active state, so those are its values. A
+        // state that holds others is never one of them.
+        let leaves = chart.leaves();
         let mut variables = vec![Variable {
             name: STATE.into(),
             causality: Causality::Local,
             variability: Variability::Discrete,
-            value_type: ValueType::Enum(chart.names.clone()),
+            value_elements: input
+                .elements
+                .states
+                .iter()
+                // A name that is no state at all stays, to be refused.
+                .filter(|(state, _)| leaves.contains(state) || chart.state_id(state).is_none())
+                .map(|(state, element)| (state.clone(), element.clone()))
+                .collect(),
+            value_type: ValueType::Enum(leaves),
             unit: None,
             element: input.element.clone(),
             start: None,
-            value_elements: input.elements.states.clone(),
         }];
         if chart.clock_state.is_some() {
             variables.push(Variable {

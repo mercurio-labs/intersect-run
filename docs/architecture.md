@@ -67,6 +67,10 @@ the signal, level parameter and Boolean output of a crossing, and `:rising` for
 one met from below, it runs an FMI 3.0
 FMU with event mode and early return and reports the output as an emitted event.
 
+A state machine may hold states inside a state. A transition is looked for
+from the innermost active state outward, and its `state` variable takes the
+names of the innermost states only.
+
 `intersect_run::constants` is a component that only holds fixed values, such as
 the limits a requirement states, as `intersect.constants@1`.
 

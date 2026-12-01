@@ -217,6 +217,17 @@ impl Chart {
         }
     }
 
+    /// The states that hold no others, in declaration order. The active
+    /// leaf is always one of these.
+    pub fn leaves(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .enumerate()
+            .filter(|(index, path)| path.last() == Some(&StateId(*index)))
+            .map(|(index, _)| self.names[index].clone())
+            .collect()
+    }
+
     pub fn active(state: &State, id: StateId) -> bool {
         state.active.contains(&id)
     }
